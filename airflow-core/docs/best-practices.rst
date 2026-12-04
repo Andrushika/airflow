@@ -882,6 +882,11 @@ resume path directly:
     ``op.execute(context)`` and ``ti.render_templates(context)`` with
     ``op.render_template_fields(context)`` as shown above.
 
+To run one task through the real task runner, with no metadata database, see
+:doc:`Testing Tasks <task-sdk:testing-tasks>` in the Task SDK (experimental). It
+reads Variables and Connections only from its arguments, so the environment variables shown under
+"Mocking variables and connections" below do not apply to it.
+
 To exercise a whole Dag run rather than a single operator, see
 :ref:`Testing Dags with dag.test() <concepts:debugging>`. That is an integration test: it needs a
 metadata database and a Dag that Airflow can serialize, so it is not a substitute for the unit

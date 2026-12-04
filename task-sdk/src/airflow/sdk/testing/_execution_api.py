@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
 from typing import Any
 
 import httpx2
@@ -29,15 +28,111 @@ from airflow.sdk.api.client import Client
 from airflow.sdk.api.datamodels._generated import (
     ConnectionResponse,
     DagRun,
+    PrevSuccessfulDagRunResponse,
     TIRunContext,
 )
 
-XComKey = tuple[str, int]
-Handler = Callable[[re.Match[str], httpx2.Request], httpx2.Response]
+# dag_id, run_id, task_id, key, map_index
+_XComKey = tuple[str, str, str, str, int]
 
 _NOT_FOUND = {"detail": {"reason": "not_found"}}
-_TI = r"task-instances/[^/]+"
-_XCOM = r"xcoms/[^/]+/[^/]+/([^/]+)/([^/]+)"
+
+# Every route of the real Execution API, as "METHOD path", with the method that answers it here, or None
+# when this server refuses it. airflow-core's contract test fails when a real route is missing or extra,
+# and when an answered route has no scenario.
+# The first matching entry wins, so a literal path segment is listed before a parameter in its place.
+ROUTES: dict[str, str | None] = {
+    "PATCH /task-instances/{task_instance_id}/run": "_start_task_instance",
+    "PATCH /task-instances/{task_instance_id}/state": "_accept",
+    # An in-process run has no supervisor loop, so nothing sends a heartbeat.
+    "PUT /task-instances/{task_instance_id}/heartbeat": None,
+    "PUT /task-instances/{task_instance_id}/rtif": "_set_rendered_fields",
+    "PATCH /task-instances/{task_instance_id}/rendered-map-index": "_set_rendered_map_index",
+    "PATCH /task-instances/{task_instance_id}/skip-downstream": "_skip_downstream",
+    "GET /task-instances/{task_instance_id}/validate-inlets-and-outlets": "_validate_assets",
+    "PATCH /task-instances/{task_instance_id}/dag-run-note": None,
+    "GET /task-instances/{task_instance_id}/previous-successful-dagrun": "_get_previous_success",
+    "GET /task-instances/breadcrumbs": None,
+    "GET /task-instances/count": None,
+    "GET /task-instances/states": None,
+    "GET /task-instances/previous/{dag_id}/{task_id}": None,
+    "GET /task-reschedules/{task_instance_id}/start_date": None,
+    "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}/slice": "_get_xcom_slice",
+    "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}/item/{offset}": "_get_xcom_item",
+    "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}": "_get_xcom",
+    "HEAD /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}": "_count_xcoms",
+    "POST /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}": "_set_xcom",
+    "DELETE /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}": "_delete_xcom",
+    "GET /connections/{connection_id:path}": "_get_connection",
+    "GET /variables/keys": "_list_variable_keys",
+    "GET /variables/{variable_key:path}": "_get_variable",
+    "PUT /variables/{variable_key:path}": "_set_variable",
+    "DELETE /variables/{variable_key:path}": "_delete_variable",
+    "GET /store/ti/{task_instance_id}/{key:path}": "_get_task_state",
+    "PUT /store/ti/{task_instance_id}/{key:path}": "_set_task_state",
+    "DELETE /store/ti/{task_instance_id}/{key:path}": "_delete_task_state",
+    "DELETE /store/ti/{task_instance_id}": "_clear_task_state",
+    "GET /store/asset/by-name/value": None,
+    "PUT /store/asset/by-name/value": None,
+    "DELETE /store/asset/by-name/value": None,
+    "DELETE /store/asset/by-name/clear": None,
+    "GET /store/asset/by-uri/value": None,
+    "PUT /store/asset/by-uri/value": None,
+    "DELETE /store/asset/by-uri/value": None,
+    "DELETE /store/asset/by-uri/clear": None,
+    "GET /asset-events/by-asset": None,
+    "GET /asset-events/by-asset-alias": None,
+    "GET /assets/by-alias": None,
+    "GET /assets/by-name": None,
+    "GET /assets/by-uri": None,
+    "GET /connection-tests/{connection_test_id}/connection": None,
+    "PATCH /connection-tests/{connection_test_id}": None,
+    "GET /dag-runs/count": None,
+    "GET /dag-runs/previous": None,
+    "GET /dag-runs/{dag_id}/previous": None,
+    "GET /dag-runs/{dag_id}/{run_id}": None,
+    "GET /dag-runs/{dag_id}/{run_id}/state": None,
+    "POST /dag-runs/{dag_id}/{run_id}": None,
+    "POST /dag-runs/{dag_id}/{run_id}/clear": None,
+    "GET /dags/{dag_id}": None,
+    "GET /health": None,
+    "GET /health/ping": None,
+    "GET /hitlDetails/{task_instance_id}": None,
+    "PATCH /hitlDetails/{task_instance_id}": None,
+    "POST /hitlDetails/{task_instance_id}": None,
+    "PATCH /callbacks/{callback_id}/run": None,
+    "PATCH /callbacks/{callback_id}/state": None,
+    "POST /jobs": None,
+    "GET /jobs/{job_id}/bundles": None,
+    "POST /jobs/{job_id}/bundles/{bundle_name:path}/inventory": None,
+    "POST /jobs/{job_id}/complete": None,
+    "POST /jobs/{job_id}/heartbeat": None,
+    "POST /jobs/{job_id}/parse-results": None,
+    "POST /jobs/{job_id}/parse-token": None,
+    "POST /jobs/{job_id}/requested-work/{kind}/claim": None,
+    "POST /jobs/{job_id}/requested-work/{kind}/{work_id}/ack": None,
+}
+
+
+def _compile_path(template: str) -> re.Pattern[str]:
+    """
+    Match a path the way Starlette matches the template: ``{name}`` is one segment, ``{name:path}`` any.
+
+    The Task SDK does not depend on Starlette, so its ``compile_path`` is not available here.
+    """
+    return re.compile(
+        "".join(
+            f"(?P<{param[1]}>{'.+' if param[2] else '[^/]+'})"
+            if (param := re.fullmatch(r"\{(\w+)(:path)?\}", part))
+            else re.escape(part)
+            for part in re.split(r"(\{\w+(?::path)?\})", template)
+        )
+    )
+
+
+def _get_int(request: httpx2.Request, name: str) -> int | None:
+    value = request.url.params.get(name)
+    return None if value is None else int(value)
 
 
 class _NoRetryClient(Client):
@@ -50,62 +145,60 @@ class InMemoryExecutionAPI:
     """
     Answer the Execution API requests of one task instance from dictionaries.
 
-    A request it does not implement gets a 501 and is recorded in ``unhandled``, so the caller can
-    fail loudly instead of letting the task see an answer the real server would not give.
+    A request it refuses gets a 501 and is recorded in ``unhandled``, so the caller can fail loudly
+    instead of letting the task see an answer the real server would not give.
     """
 
     def __init__(self, dag_run: DagRun, *, max_tries: int, should_retry: bool) -> None:
         self.run_context = TIRunContext(dag_run=dag_run, max_tries=max_tries, should_retry=should_retry)
-        self.xcoms: dict[str, dict[XComKey, Any]] = {}
+        self.xcoms: dict[_XComKey, Any] = {}
         self.variables: dict[str, str] = {}
         self.connections: dict[str, ConnectionResponse] = {}
         self.task_store: dict[str, Any] = {}
+        self.previous_success = PrevSuccessfulDagRunResponse()
         self.skipped_downstream: list[str | tuple[str, int]] = []
+        self.rendered_fields: dict[str, Any] | None = None
+        self.rendered_map_index: str | None = None
         self.unhandled: list[str] = []
-        self._routes: list[tuple[str, re.Pattern[str], Handler]] = [
-            ("PATCH", re.compile(rf"{_TI}/run"), self._start),
-            ("PATCH", re.compile(rf"{_TI}/state"), self._no_content),
-            ("PUT", re.compile(rf"{_TI}/heartbeat"), self._no_content),
-            ("PUT", re.compile(rf"{_TI}/rtif"), self._created),
-            ("PATCH", re.compile(rf"{_TI}/rendered-map-index"), self._no_content),
-            ("PATCH", re.compile(rf"{_TI}/skip-downstream"), self._skip_downstream),
-            ("GET", re.compile(rf"{_TI}/validate-inlets-and-outlets"), self._validate_assets),
-            ("GET", re.compile(r"task-reschedules/[^/]+/start_date"), self._reschedule_start),
-            ("GET", re.compile(rf"{_XCOM}/slice"), self._xcom_slice),
-            ("GET", re.compile(rf"{_XCOM}/item/(-?\d+)"), self._xcom_item),
-            ("GET", re.compile(_XCOM), self._xcom_get),
-            ("HEAD", re.compile(_XCOM), self._xcom_head),
-            ("POST", re.compile(_XCOM), self._xcom_set),
-            ("DELETE", re.compile(_XCOM), self._xcom_delete),
-            ("GET", re.compile(r"connections/(.+)"), self._connection),
-            ("GET", re.compile(r"variables/(.+)"), self._variable_get),
-            ("PUT", re.compile(r"variables/(.+)"), self._variable_put),
-            ("GET", re.compile(r"store/ti/[^/]+/(.+)"), self._store_get),
-            ("PUT", re.compile(r"store/ti/[^/]+/(.+)"), self._store_put),
-            ("DELETE", re.compile(r"store/ti/[^/]+/(.+)"), self._store_delete),
+        self.answered_routes: set[str] = set()
+        self._routes = [
+            (route, _compile_path(route.split(" ", 1)[1]), handler) for route, handler in ROUTES.items()
         ]
 
-    def client(self) -> Client:
+    def build_client(self) -> Client:
         client = _NoRetryClient(base_url=None, dry_run=True, token="", transport=httpx2.MockTransport(self))
-        client.base_url = "http://in-memory.invalid./"  # type: ignore[assignment]
+        client.base_url = "http://in-memory.invalid./"
         return client
 
     def __call__(self, request: httpx2.Request) -> httpx2.Response:
-        path = request.url.path.lstrip("/")
-        for method, pattern, handler in self._routes:
-            if request.method == method and (match := pattern.fullmatch(path)):
-                return handler(match, request)
-        self.unhandled.append(f"{request.method} {path}")
-        return httpx2.Response(501, json={"detail": f"not implemented in memory: {request.method} {path}"})
+        for route, pattern, handler in self._routes:
+            if route.startswith(f"{request.method} ") and (match := pattern.fullmatch(request.url.path)):
+                if handler is None:
+                    return self._refuse(request, route, reason="not implemented in memory")
+                self.answered_routes.add(route)
+                return getattr(self, handler)(match, request)
+        return self._refuse(request, None, reason="no such route")
 
-    def _start(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+    def _refuse(self, request: httpx2.Request, route: str | None, *, reason: str) -> httpx2.Response:
+        self.unhandled.append(f"{route or f'{request.method} {request.url.path}'} ({reason})")
+        return httpx2.Response(501, json={"detail": {"reason": reason, "route": route}})
+
+    def _start_task_instance(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(200, content=self.run_context.model_dump_json())
 
-    def _no_content(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+    def _accept(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(204)
 
-    def _created(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+    def _get_previous_success(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, content=self.previous_success.model_dump_json())
+
+    def _set_rendered_fields(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+        self.rendered_fields = json.loads(request.content)
         return httpx2.Response(201, json={"message": "ok"})
+
+    def _set_rendered_map_index(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+        self.rendered_map_index = json.loads(request.content)
+        return httpx2.Response(204)
 
     def _skip_downstream(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
         tasks = json.loads(request.content)["tasks"]
@@ -115,70 +208,96 @@ class InMemoryExecutionAPI:
     def _validate_assets(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(200, json={"inactive_assets": []})
 
-    def _reschedule_start(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
-        return httpx2.Response(200, json=None)
+    def _get_xcom_values(self, match: re.Match[str]) -> list[Any]:
+        """Return the XComs of every map index of the task the request names, in map index order."""
+        wanted = (match["dag_id"], match["run_id"], match["task_id"], match["key"])
+        return [value for key, value in sorted(self.xcoms.items()) if key[:4] == wanted]
 
-    def _values(self, match: re.Match[str]) -> list[Any]:
-        found = self.xcoms.get(match.group(2), {})
-        return [value for (task_id, _), value in sorted(found.items()) if task_id == match.group(1)]
+    def _get_xcom_key(self, match: re.Match[str], request: httpx2.Request) -> _XComKey:
+        map_index = _get_int(request, "map_index")
+        return (
+            match["dag_id"],
+            match["run_id"],
+            match["task_id"],
+            match["key"],
+            -1 if map_index is None else map_index,
+        )
 
-    def _xcom_slice(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
-        return httpx2.Response(200, json=self._values(match))
+    def _get_xcom_slice(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+        selected = slice(_get_int(request, "start"), _get_int(request, "stop"), _get_int(request, "step"))
+        return httpx2.Response(200, json=self._get_xcom_values(match)[selected])
 
-    def _xcom_item(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
-        values = self._values(match)
-        offset = int(match.group(3))
+    def _get_xcom_item(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+        # A key that ends in "/item/<text>" reaches this route on the server too, which rejects the offset.
+        if not re.fullmatch(r"-?\d+", match["offset"]):
+            return httpx2.Response(422, json={"detail": "offset is not an integer"})
+        values = self._get_xcom_values(match)
+        offset = int(match["offset"])
         if -len(values) <= offset < len(values):
             return httpx2.Response(200, json=values[offset])
         return httpx2.Response(404, json=_NOT_FOUND)
 
-    def _xcom_key(self, match: re.Match[str], request: httpx2.Request) -> XComKey:
-        return match.group(1), int(request.url.params.get("map_index", -1))
-
-    def _xcom_get(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
-        found = self.xcoms.get(match.group(2), {})
-        key = self._xcom_key(match, request)
-        if key in found:
-            return httpx2.Response(200, json={"key": match.group(2), "value": found[key]})
+    def _get_xcom(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+        # This server has no loop, so it has no earlier iteration to read from.
+        if request.url.params.get("previous_iteration"):
+            return self._refuse(request, None, reason="previous_iteration is not implemented in memory")
+        key = self._get_xcom_key(match, request)
+        if key in self.xcoms:
+            return httpx2.Response(200, json={"key": match["key"], "value": self.xcoms[key]})
         return httpx2.Response(404, json=_NOT_FOUND)
 
-    def _xcom_head(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
-        count = len(self._values(match))
+    def _count_xcoms(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+        count = len(self._get_xcom_values(match))
         return httpx2.Response(200, headers={"Content-Range": f"map_indexes {count}"})
 
-    def _xcom_set(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
-        self.xcoms.setdefault(match.group(2), {})[self._xcom_key(match, request)] = json.loads(
-            request.content
-        )
+    def _set_xcom(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+        self.xcoms[self._get_xcom_key(match, request)] = json.loads(request.content)
         return httpx2.Response(201, json={"message": "ok"})
 
-    def _xcom_delete(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
-        self.xcoms.get(match.group(2), {}).pop(self._xcom_key(match, request), None)
+    def _delete_xcom(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+        self.xcoms.pop(self._get_xcom_key(match, request), None)
         return httpx2.Response(200, json={"message": "ok"})
 
-    def _connection(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
-        if conn := self.connections.get(match.group(1)):
+    def _get_connection(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+        if conn := self.connections.get(match["connection_id"]):
             return httpx2.Response(200, content=conn.model_dump_json(by_alias=True))
         return httpx2.Response(404, json=_NOT_FOUND)
 
-    def _variable_get(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
-        if match.group(1) in self.variables:
-            return httpx2.Response(200, json={"key": match.group(1), "value": self.variables[match.group(1)]})
+    def _list_variable_keys(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+        prefix = request.url.params.get("prefix", "")
+        offset = _get_int(request, "offset") or 0
+        limit = _get_int(request, "limit")
+        keys = sorted(key for key in self.variables if key.startswith(prefix))
+        page = keys[offset:] if limit is None else keys[offset : offset + limit]
+        return httpx2.Response(200, json={"keys": page, "total_entries": len(keys)})
+
+    def _get_variable(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+        key = match["variable_key"]
+        if key in self.variables:
+            return httpx2.Response(200, json={"key": key, "value": self.variables[key]})
         return httpx2.Response(404, json=_NOT_FOUND)
 
-    def _variable_put(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
-        self.variables[match.group(1)] = json.loads(request.content)["val"]
+    def _set_variable(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+        self.variables[match["variable_key"]] = json.loads(request.content)["val"]
         return httpx2.Response(201, json={"message": "ok"})
 
-    def _store_get(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
-        if match.group(1) in self.task_store:
-            return httpx2.Response(200, json={"value": self.task_store[match.group(1)]})
-        return httpx2.Response(404, json=_NOT_FOUND)
-
-    def _store_put(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
-        self.task_store[match.group(1)] = json.loads(request.content)["value"]
+    def _delete_variable(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+        self.variables.pop(match["variable_key"], None)
         return httpx2.Response(204)
 
-    def _store_delete(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
-        self.task_store.pop(match.group(1), None)
+    def _get_task_state(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+        if match["key"] in self.task_store:
+            return httpx2.Response(200, json={"value": self.task_store[match["key"]]})
+        return httpx2.Response(404, json=_NOT_FOUND)
+
+    def _set_task_state(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+        self.task_store[match["key"]] = json.loads(request.content)["value"]
+        return httpx2.Response(204)
+
+    def _delete_task_state(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+        self.task_store.pop(match["key"], None)
+        return httpx2.Response(204)
+
+    def _clear_task_state(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+        self.task_store.clear()
         return httpx2.Response(204)

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import importlib.util
 import logging
 import os
 import pickle
@@ -66,7 +67,6 @@ from airflow.utils.types import DagRunType
 
 from tests_common.test_utils.compat import TriggerRule, timezone
 from tests_common.test_utils.db import clear_db_runs
-from tests_common.test_utils.in_process_taskrun import pushed_xcom, run_task_no_db
 from tests_common.test_utils.taskinstance import get_template_context, run_task_instance
 from tests_common.test_utils.version_compat import (
     AIRFLOW_V_3_0_1,
@@ -1186,24 +1186,23 @@ def _cleanup_venv_cache_path():
 
 
 class _DBFreeVenvRun:
-    """Run venv-operator tests DB-free via the real-socket in-process supervisor.
+    """Run venv-operator tests DB-free via ``airflow.sdk.testing.run_task``.
 
     PythonVirtualenvOperator / ExternalPythonOperator spawn a subprocess that
     reconnects to the supervisor over a socket, so they cannot run under the
-    plain ``run_task`` mock (no socket). This mixin overrides ``BasePythonTest``'s
-    DB-backed execution to use ``run_task_no_db`` (real socketpair + in-memory
-    backend), so these classes need no ``db_test`` mark and run under xdist.
+    ``run_task`` pytest fixture, which mocks the supervisor and has no socket.
+    ``airflow.sdk.testing.run_task`` keeps the real in-process supervisor, so
+    these classes need no ``db_test`` mark and run under xdist.
     """
 
     @pytest.fixture(autouse=True)
-    def base_tests_setup(self, request, create_runtime_ti):  # overrides the DB-backed base fixture
+    def base_tests_setup(self, request):  # overrides the DB-backed base fixture
         from airflow.sdk import DAG
 
         self.dag_id = f"dag_{slugify(request.cls.__name__)}"
         self.task_id = f"task_{slugify(request.node.name, max_length=40)}"
         self.run_id = f"run_{slugify(request.node.name, max_length=40)}"
         self.ds_templated = self.default_date.date().isoformat()
-        self._create_runtime_ti = create_runtime_ti
         # A plain (un-serialized, no-DB) DAG for tests that instantiate operators directly.
         self.dag_non_serialized = DAG(
             self.dag_id, schedule=None, start_date=self.default_date, template_searchpath=TEMPLATE_SEARCHPATH
@@ -1211,6 +1210,9 @@ class _DBFreeVenvRun:
 
     def _run_dbfree(self, fn, **kwargs):
         from airflow.sdk import DAG
+
+        # Not at module level: Task SDK releases before this function was added do not have the module.
+        from airflow.sdk.testing import run_task
 
         # Fresh DAG per run, carrying template_searchpath so templated fields
         # (e.g. requirements="requirements.txt") resolve like the DB path's dag_maker.
@@ -1222,49 +1224,51 @@ class _DBFreeVenvRun:
         )
         with dag:
             task = self.opcls(task_id=self.task_id, python_callable=fn, **self.default_kwargs(**kwargs))
-        # keep the pushed XComs so assertions can read them back
-        result, self._last_xcoms = run_task_no_db(
-            task, self._create_runtime_ti, logical_date=self.default_date
-        )
-        return task, result
+        return task, run_task(task, logical_date=self.default_date)
 
     def run_as_task(self, fn, return_ti=False, **kwargs):
         task, result = self._run_dbfree(fn, **kwargs)
         if return_ti:
             return result
-        if result.error is not None:
-            raise result.error
+        if result.exception is not None:
+            raise result.exception
         return task
 
     def run_as_operator(self, fn, **kwargs):
         task, result = self._run_dbfree(fn, **kwargs)
-        if result.error is not None:
-            raise result.error
+        if result.exception is not None:
+            raise result.exception
         return task
 
-    def _pull_xcom(self, ran):  # ``ran`` is the TaskRunResult from run_as_task(return_ti=True)
-        return pushed_xcom(self._last_xcoms, ran.ti)
+    def _pull_xcom(self, ran):  # ``ran`` is the TaskTestResult from run_as_task(return_ti=True)
+        return ran.return_value
 
 
 def _dbfree_venv_supported() -> bool:
-    """Whether venv operators can run DB-free here.
-
-    Needs the Task SDK ``InProcessTestSupervisor`` with the ``client=`` parameter on
-    ``run_task_in_process`` (no ``InProcessTestSupervisor`` on Airflow 2.x; the parameter
-    is newer than 3.0/3.1, where the dry-run client cannot serve all calls).
-    """
-    if not AIRFLOW_V_3_0_PLUS:
-        return False
-    try:
-        import inspect
-
-        from airflow.sdk.execution_time.supervisor import run_task_in_process
-    except ImportError:
-        return False
-    return "client" in inspect.signature(run_task_in_process).parameters
+    """Whether venv operators can run DB-free here: the Task SDK has ``airflow.sdk.testing``."""
+    return AIRFLOW_V_3_0_PLUS and importlib.util.find_spec("airflow.sdk.testing") is not None
 
 
 _DBFREE_VENV = _dbfree_venv_supported()
+
+
+@pytest.mark.skipif(not _DBFREE_VENV, reason="needs airflow.sdk.testing")
+@mock.patch.dict(os.environ, {"AIRFLOW_VAR_REGION": "from-env"})
+def test_subprocess_reads_variables_from_run_task_arguments_only():
+    # Not at module level: these do not exist on every Airflow version this file runs against.
+    from airflow.sdk import DAG
+    from airflow.sdk.testing import run_task
+
+    def read():
+        from airflow.sdk import Variable
+
+        return Variable.get("region")
+
+    with DAG("subprocess_secrets", schedule=None):
+        op = ExternalPythonOperator(task_id="read", python=sys.executable, python_callable=read)
+
+    assert run_task(op, variables={"region": "from-test"}).return_value == "from-test"
+
 
 # Where supported, run the venv classes DB-free (no ``db_test``, xdist-friendly) via the
 # ``_DBFreeVenvRun`` mixin; otherwise fall back to the DB-backed BasePythonTest path.

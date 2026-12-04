@@ -2623,10 +2623,13 @@ class InProcessTestSupervisor(ActivitySubprocess):
             thread.start()
             yield child_sock
         finally:
-            requests.close()
+            # Closing the child's end first makes the reader see EOF, so the thread ends now and not
+            # at its next poll. The reader then unregisters and closes ``requests`` itself.
             child_sock.close()
-            self._on_socket_closed(requests)
-            thread.join(0)
+            thread.join(1)
+            if requests in self._open_sockets:
+                self._on_socket_closed(requests)
+            requests.close()
             os.environ.pop("__AIRFLOW_SUPERVISOR_FD", None)
 
     @classmethod
@@ -3013,6 +3016,8 @@ def ensure_secrets_backend_loaded() -> list[BaseSecretsBackend]:
     Initialize secrets backend with auto-detected context.
 
     Detection strategy:
+    0. _AIRFLOW_EXECUTION_API_SECRETS_ONLY=1 → ExecutionAPISecretsBackend alone, for a task that
+       ``airflow.sdk.testing.run_task`` runs and for a subprocess that task starts
     1. SUPERVISOR_COMMS exists and is set → client chain (ExecutionAPISecretsBackend)
     2. _AIRFLOW_PROCESS_CONTEXT=server env var → server chain (MetastoreBackend)
     3. Neither → fallback chain (only env vars + external backends, no MetastoreBackend)
@@ -3027,7 +3032,14 @@ def ensure_secrets_backend_loaded() -> list[BaseSecretsBackend]:
     import os
 
     from airflow.sdk.configuration import ensure_secrets_loaded
-    from airflow.sdk.execution_time.secrets import DEFAULT_SECRETS_SEARCH_PATH_WORKERS
+    from airflow.sdk.execution_time.secrets import (
+        DEFAULT_SECRETS_SEARCH_PATH_WORKERS,
+        EXECUTION_API_SECRETS_ONLY_ENV,
+        ExecutionAPISecretsBackend,
+    )
+
+    if os.environ.get(EXECUTION_API_SECRETS_ONLY_ENV) == "1":
+        return [ExecutionAPISecretsBackend()]
 
     # 1. Check for client context (SUPERVISOR_COMMS)
     if _supervisor_comms() is not None:

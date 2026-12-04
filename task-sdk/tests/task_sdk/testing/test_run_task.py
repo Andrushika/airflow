@@ -16,14 +16,43 @@
 # under the License.
 from __future__ import annotations
 
+import os
+import signal
+import threading
 from datetime import UTC, datetime, timedelta
+from unittest import mock
 
+import httpx2
 import pytest
 
+from airflow.providers.standard.operators.bash import BashOperator
+from airflow.providers.standard.operators.trigger_dagrun import TriggerDagRunOperator
 from airflow.providers.standard.sensors.python import PythonSensor
-from airflow.providers.standard.triggers.temporal import DateTimeTrigger, TimeDeltaTrigger
-from airflow.sdk import DAG, Asset, BaseOperator, Connection, TaskInstanceState, Variable, task
+from airflow.providers.standard.triggers.temporal import TimeDeltaTrigger
+from airflow.sdk import (
+    DAG,
+    Asset,
+    AssetAlias,
+    BaseOperator,
+    Connection,
+    TaskInstanceState,
+    Variable,
+    get_current_context,
+    task,
+    task_group,
+)
+from airflow.sdk.api.datamodels._generated import DagRun, DagRunState, DagRunType
+from airflow.sdk.definitions.timetables.assets import AssetOrTimeSchedule
+from airflow.sdk.definitions.timetables.interval import CronDataIntervalTimetable
+from airflow.sdk.definitions.timetables.trigger import (
+    CronPartitionTimetable,
+    CronTriggerTimetable,
+    DeltaTriggerTimetable,
+)
+from airflow.sdk.execution_time.cache import SecretCache
+from airflow.sdk.execution_time.secrets import EXECUTION_API_SECRETS_ONLY_ENV
 from airflow.sdk.testing import run_task
+from airflow.sdk.testing._execution_api import InMemoryExecutionAPI
 
 LOGICAL_DATE = datetime(2026, 3, 5, tzinfo=UTC)
 
@@ -38,9 +67,8 @@ class WaitThenFinish(BaseOperator):
 
 def run_details():
     @task
-    def read(**context):
-        ti = context["ti"]
-        return [context["ds"], context["dag_run"].conf, ti.try_number, ti.map_index]
+    def read(ti, dag_run, ds):
+        return [ds, dag_run.conf, ti.try_number, ti.map_index]
 
     return read(), {"logical_date": LOGICAL_DATE, "conf": {"limit": 99}, "try_number": 2}
 
@@ -79,9 +107,14 @@ def async_task():
 
 def triggering_asset_events():
     @task
-    def read(**context):
-        events = context["triggering_asset_events"][Asset("s3://in")]
-        return [context["dag_run"].run_type, [event.extra for event in events]]
+    def read(triggering_asset_events, dag_run):
+        events = triggering_asset_events[Asset("s3://in")]
+        return [
+            dag_run.run_type,
+            dag_run.logical_date,
+            dag_run.run_id.split("__")[0],
+            [event.extra for event in events],
+        ]
 
     return read(), {"triggering_asset_events": {Asset("s3://in"): [{"rows": 1}, {"rows": 2}]}}
 
@@ -95,7 +128,7 @@ def triggering_asset_events():
         pytest.param(async_task, "async-ok", id="async-task"),
         pytest.param(
             triggering_asset_events,
-            ["asset_triggered", [{"rows": 1}, {"rows": 2}]],
+            ["asset_triggered", None, "asset_triggered", [{"rows": 1}, {"rows": 2}]],
             id="triggering-asset-events",
         ),
     ],
@@ -114,7 +147,10 @@ def test_sensor_reschedules():
     with DAG("sensor", schedule=None):
         op = PythonSensor(task_id="not_yet", python_callable=lambda: False, mode="reschedule")
 
-    assert run_task(op).state == TaskInstanceState.UP_FOR_RESCHEDULE
+    result = run_task(op, logical_date=LOGICAL_DATE)
+
+    assert result.state == TaskInstanceState.UP_FOR_RESCHEDULE
+    assert result.reschedule_date > LOGICAL_DATE
 
 
 def test_deferral():
@@ -124,7 +160,8 @@ def test_deferral():
     result = run_task(op)
 
     assert result.state == TaskInstanceState.DEFERRED
-    assert isinstance(result.trigger, DateTimeTrigger)
+    assert result.trigger_classpath == "airflow.providers.standard.triggers.temporal.DateTimeTrigger"
+    assert set(result.trigger_kwargs) == {"moment", "end_from_trigger"}
     assert (result.next_method, result.next_kwargs) == ("finish", {"tag": "x"})
 
 
@@ -144,15 +181,33 @@ def test_outlet_events():
 
 def test_unsupported_request_raises():
     with DAG("unsupported", schedule=None):
+        op = TriggerDagRunOperator(task_id="trigger", trigger_dag_id="other")
+
+    with pytest.raises(NotImplementedError, match="POST /dag-runs/"):
+        run_task(op)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        pytest.param({}, ["None", "None"], id="no-earlier-run"),
+        pytest.param(
+            {"previous_success": {"start_date": LOGICAL_DATE, "data_interval_end": LOGICAL_DATE}},
+            ["2026-03-05 00:00:00+00:00", "2026-03-05 00:00:00+00:00"],
+            id="given",
+        ),
+    ],
+)
+def test_previous_success(kwargs, expected):
+    with DAG("previous", schedule=None):
 
         @task
-        def delete():
-            Variable.delete("threshold")
+        def read(prev_start_date_success, prev_data_interval_end_success):
+            return [str(prev_start_date_success), str(prev_data_interval_end_success)]
 
-        op = delete()
+        op = read()
 
-    with pytest.raises(NotImplementedError, match="DELETE variables/threshold"):
-        run_task(op)
+    assert run_task(op, **kwargs).return_value == expected
 
 
 def test_derived_xcom_arg_is_rejected():
@@ -166,3 +221,505 @@ def test_derived_xcom_arg_is_rejected():
 
     with pytest.raises(TypeError, match="not"):
         run_task(derived)
+
+
+def test_result_names_the_task_instance():
+    with DAG("names", schedule=None):
+
+        @task
+        def double(x):
+            return x * 2
+
+        op = double.expand(x=[1, 2])
+
+    result = run_task(op, map_index=1, try_number=3)
+
+    assert (result.task_id, result.map_index, result.try_number) == ("double", 1, 3)
+
+
+def test_rendered_fields():
+    with DAG("rendered", schedule=None):
+        op = BashOperator(task_id="echo", bash_command="echo {{ ds }}")
+
+    assert run_task(op, logical_date=LOGICAL_DATE).rendered_fields["bash_command"] == "echo 2026-03-05"
+
+
+def test_rendered_map_index():
+    with DAG("rendered_map_index", schedule=None):
+
+        @task(map_index_template="{{ name }}")
+        def load(name):
+            get_current_context()["name"] = name
+
+        op = load.expand(name=["a.csv", "b.csv"])
+
+    assert run_task(op, map_index=1).rendered_map_index == "b.csv"
+
+
+def test_variables_after_the_run():
+    with DAG("variables", schedule=None):
+
+        @task
+        def rotate():
+            Variable.set("current", "v2")
+            Variable.delete("previous")
+            return list(Variable.keys())
+
+        op = rotate()
+
+    result = run_task(op, variables={"previous": "v0", "current": "v1"})
+
+    assert result.variables == {"current": "v2"}
+    assert result.return_value == ["current"]
+
+
+@mock.patch.dict(
+    os.environ,
+    {"AIRFLOW_VAR_REGION": "from-env", "AIRFLOW_CONN_WAREHOUSE": "postgres://env-host:5432/db"},
+)
+def test_variables_and_connections_come_from_the_arguments_only():
+    with DAG("secrets", schedule=None):
+
+        @task
+        def read():
+            return [Variable.get("region"), Connection.get("warehouse").host]
+
+        op = read()
+
+    given = run_task(
+        op,
+        variables={"region": "from-test"},
+        connections=[Connection(conn_id="warehouse", conn_type="postgres", host="test-host")],
+    )
+    not_given = run_task(op)
+
+    assert given.return_value == ["from-test", "test-host"]
+    assert not_given.state == TaskInstanceState.FAILED
+
+
+@mock.patch.dict(os.environ, {"AIRFLOW_CTX_DAG_ID": "set-before-the-call"})
+def test_call_leaves_no_process_state():
+    with DAG("process_state", schedule=None):
+
+        @task
+        def noop():
+            return None
+
+        op = noop()
+    context_variables = {key: value for key, value in os.environ.items() if key.startswith("AIRFLOW_CTX_")}
+    handler = signal.getsignal(signal.SIGTERM)
+    threads = threading.active_count()
+
+    run_task(op)
+
+    assert {
+        key: value for key, value in os.environ.items() if key.startswith("AIRFLOW_CTX_")
+    } == context_variables
+    assert signal.getsignal(signal.SIGTERM) is handler
+    assert threading.active_count() == threads
+    assert EXECUTION_API_SECRETS_ONLY_ENV not in os.environ
+
+
+def test_call_outside_the_main_thread_is_rejected():
+    with DAG("thread", schedule=None):
+
+        @task
+        def noop():
+            return None
+
+        op = noop()
+    raised = []
+
+    def call():
+        try:
+            run_task(op)
+        except RuntimeError as error:
+            raised.append(error)
+
+    thread = threading.Thread(target=call)
+    thread.start()
+    thread.join()
+
+    assert [str(error) for error in raised] == ["run_task must be called from the main thread"]
+
+
+def read_data_interval(data_interval_start, data_interval_end):
+    return [data_interval_start.isoformat(), data_interval_end.isoformat()]
+
+
+@pytest.mark.parametrize(
+    ("schedule", "kwargs", "expected"),
+    [
+        pytest.param(None, {}, ["2026-03-05T00:00:00+00:00"] * 2, id="no-schedule"),
+        pytest.param(
+            CronTriggerTimetable("0 0 * * *", timezone="UTC"),
+            {},
+            ["2026-03-05T00:00:00+00:00"] * 2,
+            id="cron-trigger",
+        ),
+        pytest.param(
+            DeltaTriggerTimetable(timedelta(hours=1)),
+            {},
+            ["2026-03-05T00:00:00+00:00"] * 2,
+            id="delta-trigger",
+        ),
+        pytest.param(
+            CronTriggerTimetable("0 0 * * *", timezone="UTC", interval=timedelta(hours=6)),
+            {},
+            ["2026-03-04T18:00:00+00:00", "2026-03-05T00:00:00+00:00"],
+            id="cron-with-interval",
+        ),
+        pytest.param(
+            CronDataIntervalTimetable("0 0 * * *", timezone="UTC"),
+            {"data_interval": (LOGICAL_DATE - timedelta(days=1), LOGICAL_DATE)},
+            ["2026-03-04T00:00:00+00:00", "2026-03-05T00:00:00+00:00"],
+            id="given",
+        ),
+    ],
+)
+def test_data_interval(schedule, kwargs, expected):
+    with DAG("data_interval", schedule=schedule):
+        op = task(read_data_interval)()
+
+    assert run_task(op, logical_date=LOGICAL_DATE, **kwargs).return_value == expected
+
+
+@pytest.mark.parametrize(
+    "timetable",
+    [
+        pytest.param(CronDataIntervalTimetable("0 0 * * *", timezone="UTC"), id="cron-data-interval"),
+        pytest.param(CronPartitionTimetable("0 0 * * *", timezone="UTC"), id="subclass-of-cron-trigger"),
+        pytest.param(
+            AssetOrTimeSchedule(
+                timetable=CronTriggerTimetable("0 0 * * *", timezone="UTC"), assets=[Asset("s3://in")]
+            ),
+            id="subclass-of-asset-triggered",
+        ),
+    ],
+)
+def test_data_interval_only_airflow_core_can_compute_is_required(timetable):
+    with DAG("data_interval", schedule=timetable):
+        op = task(read_data_interval)()
+
+    with pytest.raises(ValueError, match="data_interval="):
+        run_task(op, logical_date=LOGICAL_DATE)
+
+
+def test_run_without_logical_date_has_no_data_interval():
+    with DAG("data_interval", schedule=CronDataIntervalTimetable("0 0 * * *", timezone="UTC")):
+
+        @task
+        def read(dag_run):
+            return [dag_run.data_interval_start, dag_run.data_interval_end]
+
+        op = read()
+
+    assert run_task(op, logical_date=None).return_value == [None, None]
+
+
+def test_run_details_the_task_sees():
+    with DAG("details", schedule=None):
+
+        @task(retries=2)
+        def read(ti, dag_run):
+            return [ti.max_tries, dag_run.conf]
+
+        op = read()
+
+    assert run_task(op).return_value == [2, {}]
+
+
+def test_result_holds_only_the_xcoms_of_the_task():
+    with DAG("own_xcoms", schedule=None):
+
+        @task(multiple_outputs=True)
+        def stats():
+            return {"rows": 0}
+
+        @task
+        def report(rows, ti):
+            ti.xcom_push(key="count", value=rows)
+            return rows * 2
+
+        op = report(stats()["rows"])
+
+    assert run_task(op, upstream={"stats": {"rows": 3}}).xcoms == {"return_value": 6, "count": 3}
+
+
+def test_upstream_with_multiple_outputs_gives_each_key():
+    with DAG("multiple_outputs", schedule=None):
+
+        @task(multiple_outputs=True)
+        def stats():
+            return {"rows": 0}
+
+        @task
+        def consume(rows):
+            return rows
+
+        op = consume(stats()["rows"])
+
+    assert run_task(op, upstream={"stats": {"rows": 3}}).return_value == 3
+
+
+def test_xcom_of_another_dag_is_not_found():
+    with DAG("this_dag", schedule=None):
+
+        @task
+        def extract():
+            return [1]
+
+        @task
+        def read(ti):
+            return [ti.xcom_pull(task_ids="extract"), ti.xcom_pull(task_ids="extract", dag_id="other")]
+
+        extract() >> (op := read())
+
+    assert run_task(op, upstream={"extract": [10]}).return_value == [[10], None]
+
+
+def test_declared_outlet_the_task_did_not_write_to_has_an_event():
+    with DAG("outlet_default", schedule=None):
+
+        @task(outlets=[Asset("s3://out")])
+        def publish():
+            return None
+
+        op = publish()
+
+    assert run_task(op).outlet_events == [
+        {"dest_asset_key": {"name": "s3://out", "uri": "s3://out/"}, "extra": {}}
+    ]
+
+
+@mock.patch.object(SecretCache, "_ttl", timedelta(minutes=15), create=True)
+@mock.patch.object(SecretCache, "_cache", {})
+def test_cached_secret_is_not_read():
+    SecretCache.save_variable("region", "from-cache")
+    with DAG("cached", schedule=None):
+
+        @task
+        def read():
+            return Variable.get("region")
+
+        op = read()
+
+    assert run_task(op, variables={"region": "from-test"}).return_value == "from-test"
+    assert SecretCache.get_variable("region") == "from-cache"
+
+
+def build_plain():
+    @task
+    def plain():
+        return None
+
+    return plain()
+
+
+def build_mapped():
+    @task
+    def double(x):
+        return x
+
+    return double.expand(x=[1, 2])
+
+
+def build_consumer():
+    @task
+    def one():
+        return 1
+
+    @task
+    def each(x):
+        return x
+
+    @task
+    def consume(first, rest):
+        return [first, list(rest)]
+
+    return consume(one(), each.expand(x=[1, 2]))
+
+
+def build_with_asset_reference():
+    @task(outlets=[Asset.ref(name="orders")])
+    def publish():
+        return None
+
+    return publish()
+
+
+@pytest.mark.parametrize(
+    ("build", "kwargs", "error", "message"),
+    [
+        pytest.param(build_plain, {"try_number": 0}, ValueError, "try_number starts at 1", id="try-0"),
+        pytest.param(build_plain, {"map_index": 3}, ValueError, "takes no map_index", id="index-unmapped"),
+        pytest.param(build_plain, {"map_index": -2}, ValueError, "takes no map_index", id="index-below"),
+        pytest.param(build_mapped, {}, ValueError, "needs a map_index", id="mapped-without-index"),
+        pytest.param(
+            build_plain, {"upstream": {"plain": 1}}, ValueError, "the task that runs", id="upstream-own"
+        ),
+        pytest.param(
+            build_mapped,
+            {"mapped_upstream": {"double": [1]}, "map_index": 0},
+            ValueError,
+            "the task that runs",
+            id="mapped-upstream-own",
+        ),
+        pytest.param(
+            build_plain, {"upstream": {"extrct": 1}}, ValueError, "not a task of Dag", id="upstream-typo"
+        ),
+        pytest.param(
+            build_consumer,
+            {"upstream": {"each": [1, 2]}},
+            ValueError,
+            "belongs in mapped_upstream",
+            id="mapped-task-in-upstream",
+        ),
+        pytest.param(
+            build_consumer,
+            {"mapped_upstream": {"one": [1]}},
+            ValueError,
+            "belongs in upstream",
+            id="plain-task-in-mapped-upstream",
+        ),
+        pytest.param(
+            build_plain, {"variables": {"cfg": {"a": 1}}}, TypeError, "Variables hold text", id="variable"
+        ),
+        pytest.param(
+            build_plain,
+            {"previous_success": {"start_dat": LOGICAL_DATE}},
+            ValueError,
+            "previous_success takes",
+            id="previous-success-key",
+        ),
+        pytest.param(
+            build_plain,
+            {"connections": [Connection(conn_id="api", host="example.com")]},
+            ValueError,
+            "need a conn_type",
+            id="connection-without-type",
+        ),
+        pytest.param(
+            build_plain,
+            {"connections": [Connection(conn_id="api", conn_type="http")] * 2},
+            ValueError,
+            "more than one connection",
+            id="connection-twice",
+        ),
+        pytest.param(
+            build_plain,
+            {"triggering_asset_events": {Asset("s3://in"): []}},
+            ValueError,
+            "no event for",
+            id="asset-without-event",
+        ),
+        pytest.param(
+            build_with_asset_reference, {}, NotImplementedError, "asset reference", id="asset-reference"
+        ),
+    ],
+)
+def test_argument_that_cannot_describe_a_real_run_is_rejected(build, kwargs, error, message):
+    with DAG("arguments", schedule=None):
+        op = build()
+
+    with pytest.raises(error, match=message):
+        run_task(op, **kwargs)
+
+
+def test_upstream_dict_without_multiple_outputs_stays_one_value():
+    with DAG("one_value", schedule=None):
+
+        @task
+        def stats():
+            return {"rows": 0}
+
+        @task
+        def read(ti):
+            return [ti.xcom_pull(task_ids="stats"), ti.xcom_pull(task_ids="stats", key="rows")]
+
+        stats() >> (op := read())
+
+    assert run_task(op, upstream={"stats": {"rows": 3}}).return_value == [{"rows": 3}, None]
+
+
+def test_event_sent_through_an_alias_is_kept():
+    with DAG("alias", schedule=None):
+
+        @task(outlets=[AssetAlias("orders")])
+        def publish(*, outlet_events):
+            outlet_events[AssetAlias("orders")].add(Asset("s3://bucket/orders"), extra={"rows": 3})
+
+        op = publish()
+
+    assert [(event["source_alias_name"], event["extra"]) for event in run_task(op).outlet_events] == [
+        ("orders", {"rows": 3})
+    ]
+
+
+def build_api() -> InMemoryExecutionAPI:
+    dag_run = DagRun(
+        dag_id="d",
+        run_id="r",
+        logical_date=LOGICAL_DATE,
+        data_interval_start=LOGICAL_DATE,
+        data_interval_end=LOGICAL_DATE,
+        run_after=LOGICAL_DATE,
+        start_date=LOGICAL_DATE,
+        end_date=None,
+        run_type=DagRunType.MANUAL,
+        state=DagRunState.RUNNING,
+        conf={},
+        consumed_asset_events=[],
+        partition_key=None,
+    )
+    api = InMemoryExecutionAPI(dag_run, max_tries=0, should_retry=False)
+    api.variables.update({"a": "1", "b": "2", "c": "3"})
+    return api
+
+
+@pytest.mark.parametrize(
+    ("path", "status", "body"),
+    [
+        pytest.param(
+            "/xcoms/d/r/t/report/item/latest", 422, {"detail": "offset is not an integer"}, id="item"
+        ),
+        pytest.param("/xcoms/d/r/t/k/item/0", 404, {"detail": {"reason": "not_found"}}, id="no-item"),
+        pytest.param(
+            "/xcoms/d/r/t/k?previous_iteration=true",
+            501,
+            {"detail": {"reason": "previous_iteration is not implemented in memory", "route": None}},
+            id="previous-iteration",
+        ),
+        pytest.param(
+            "/variables/keys?limit=1&offset=1", 200, {"keys": ["b"], "total_entries": 3}, id="key-page"
+        ),
+    ],
+)
+def test_in_memory_answer(path, status, body):
+    response = build_api()(httpx2.Request("GET", f"http://in-memory.invalid.{path}"))
+
+    assert (response.status_code, response.json()) == (status, body)
+
+
+def test_task_outside_a_dag_is_rejected():
+    op = BashOperator(task_id="alone", bash_command="echo hi")
+
+    with pytest.raises(ValueError, match="not in a Dag"):
+        run_task(op)
+
+
+def test_task_in_a_mapped_task_group_is_not_supported():
+    with DAG("mapped_group", schedule=None) as dag:
+
+        @task
+        def inner(x):
+            return x
+
+        @task_group
+        def group(x):
+            inner(x)
+
+        group.expand(x=[1, 2])
+
+    with pytest.raises(NotImplementedError, match="mapped task group"):
+        run_task(dag.get_task("group.inner"), map_index=0)

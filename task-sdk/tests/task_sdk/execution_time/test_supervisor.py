@@ -5252,6 +5252,21 @@ class TestInProcessTestSupervisor:
             "second": VariableResult(key="second", value="second"),
         }
 
+    def test_subprocess_socket_thread_ends_with_the_socket(self, mocker):
+        supervisor = InProcessTestSupervisor(
+            id=TI_ID,
+            pid=12345,
+            process=mocker.Mock(),
+            process_log=mocker.MagicMock(),
+            client=mocker.MagicMock(spec=sdk_client.Client),
+        )
+        threads = threading.active_count()
+
+        with supervisor._setup_subprocess_socket():
+            assert threading.active_count() == threads + 1
+
+        assert threading.active_count() == threads
+
     @patch("airflow.sdk.execution_time.request_handlers.mask_secret")
     def test_child_process_gets_a_response_through_the_real_socket(self, mock_mask_secret, mocker):
         """The same round trip, driven through the socket machinery a real child process uses."""

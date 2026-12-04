@@ -1,0 +1,112 @@
+ .. Licensed to the Apache Software Foundation (ASF) under one
+    or more contributor license agreements.  See the NOTICE file
+    distributed with this work for additional information
+    regarding copyright ownership.  The ASF licenses this file
+    to you under the Apache License, Version 2.0 (the
+    "License"); you may not use this file except in compliance
+    with the License.  You may obtain a copy of the License at
+
+ ..   http://www.apache.org/licenses/LICENSE-2.0
+
+ .. Unless required by applicable law or agreed to in writing,
+    software distributed under the License is distributed on an
+    "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+    KIND, either express or implied.  See the License for the
+    specific language governing permissions and limitations
+    under the License.
+
+.. _sdk-testing-tasks:
+
+Testing Tasks
+=============
+
+|experimental|
+
+``run_task`` runs one try of one task instance in a test. The task goes
+through the real Task SDK runner, so its context, its rendered templates, its XComs and its end
+state are what a Dag run gives it. No metadata database, scheduler or API server is needed.
+
+.. code-block:: python
+
+    from airflow.sdk import DAG, Variable, task
+    from airflow.sdk.testing import run_task
+
+
+    def test_build_report():
+        with DAG("report"):
+
+            @task
+            def extract():
+                return [1, 2, 3]
+
+            @task
+            def build_report(rows):
+                return {"rows": len(rows), "region": Variable.get("region")}
+
+            report = build_report(extract())
+
+        result = run_task(report, upstream={"extract": [10, 20]}, variables={"region": "eu"})
+
+        assert result.state == "success"
+        assert result.return_value == {"rows": 2, "region": "eu"}
+
+Only ``build_report`` runs. The ``extract`` task does not run: the test gives its return value
+with ``upstream``.
+
+What the test gives
+-------------------
+
+* ``upstream`` and ``mapped_upstream``: the return values of upstream tasks. For an upstream task
+  with ``multiple_outputs``, give its dict, and each key is stored too.
+* ``variables`` and ``connections``: the only Variables and Connections the task can read.
+  Environment variables such as ``AIRFLOW_VAR_*``, a configured secrets backend and the secrets
+  cache are not read, so the machine that runs the test cannot change its result. A subprocess
+  the task starts follows the same rule when it inherits the environment, which is the default
+  for the virtualenv operators. Variable values are text, as ``Variable.set`` stores them.
+* ``conf``, ``logical_date``, ``data_interval``, ``map_index`` and ``try_number``: the run and the
+  task instance. To test a retry, call ``run_task`` again with the next ``try_number``. Each call
+  starts from nothing: the task state store and the XComs of an earlier try are not carried over.
+* ``previous_success``: the latest earlier run of the Dag that succeeded, for templates such as
+  ``prev_data_interval_end_success``.
+* ``triggering_asset_events``: the asset events that triggered the run.
+
+What the test can assert
+------------------------
+
+The returned ``TaskTestResult`` holds the state of this try, the return value, every XCom the task
+pushed, the exception object the task raised, the rendered template fields, the downstream tasks
+a branch asked to skip, the asset events the run records, and the Variables after the run. For a
+deferred task it holds the trigger and the method that resumes the task. For a
+sensor in reschedule mode it holds the time of the next poke.
+
+The task runs in the process of the test. So a callback such as ``on_failure_callback`` runs
+there too, ``caplog`` gets the log records of the task, and ``capsys`` gets what it prints.
+
+What a passing test does not prove
+----------------------------------
+
+``run_task`` skips these parts of a real run, and a test that passes says nothing about them:
+
+* Dag parsing: in a real run, Airflow loads the Dag from a file.
+* Serialization: the scheduler reads a saved form of the Dag, not the Python object.
+* The supervisor process: each task runs in a child process that a supervisor watches.
+* The scheduler and the executor: trigger rules, the order of the tasks, pools and priorities.
+* The secrets lookup: a real run reads a configured secrets backend and environment variables
+  before it asks Airflow.
+
+Requests that are not supported
+-------------------------------
+
+A task talks to Airflow through the Execution API, and ``run_task`` answers those requests from
+memory. A request it does not support raises ``NotImplementedError`` that names the request.
+It never gets a made-up answer. Examples are a task that triggers another Dag, a task that waits
+for human input, and a task that reads the state of another Dag run.
+
+Three more cases are not supported:
+
+* A task inside a mapped task group. ``run_task`` raises ``NotImplementedError`` for it.
+* A task with an asset reference (``Asset.ref``) in its outlets. ``run_task`` raises
+  ``NotImplementedError`` for it.
+* The ``expanded_ti_count`` template variable. Only airflow-core computes it, so it is not set.
+
+The arguments and the result fields are in the :ref:`API reference <sdk-testing-api>`.

@@ -14,12 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-"""
-Tests written the way the best-practices docs suggest pass, while the task fails for real.
-
-Each test first makes the docs-style call, then runs the same task with ``run_task``. Every call
-gets a freshly built Dag, because the docs-style call changes the operator it is given.
-"""
+"""Each test makes the call the best-practices docs show, which passes, then runs the task with ``run_task``."""
 
 from __future__ import annotations
 
@@ -52,7 +47,7 @@ def test_ds_without_a_logical_date():
     result = run_task(build_echo_dag().get_task("echo"), logical_date=None)
 
     assert result.state == TaskInstanceState.FAILED
-    assert isinstance(result.error, jinja2.UndefinedError)
+    assert isinstance(result.exception, jinja2.UndefinedError)
 
 
 def build_partition_dag() -> DAG:
@@ -71,7 +66,7 @@ def test_execution_date_in_context():
     result = run_task(build_partition_dag().get_task("partition"), logical_date=LOGICAL_DATE)
 
     assert result.state == TaskInstanceState.FAILED
-    assert isinstance(result.error, KeyError)
+    assert isinstance(result.exception, KeyError)
 
 
 def build_total_dag() -> DAG:
@@ -96,7 +91,7 @@ def test_xcom_pull_with_a_typo():
     result = run_task(build_total_dag().get_task("total"), upstream={"extract": [1, 2, 3]})
 
     assert result.state == TaskInstanceState.FAILED
-    assert isinstance(result.error, TypeError)
+    assert isinstance(result.exception, TypeError)
 
 
 class Report:
@@ -121,7 +116,7 @@ def test_return_value_xcom_cannot_store():
     result = run_task(build_report_dag().get_task("build_report"))
 
     assert result.state == TaskInstanceState.FAILED
-    assert isinstance(result.error, TypeError)
+    assert isinstance(result.exception, TypeError)
 
 
 def build_stats_dag() -> DAG:
@@ -141,7 +136,7 @@ def test_multiple_outputs_returning_a_list():
     result = run_task(build_stats_dag().get_task("stats"))
 
     assert result.state == TaskInstanceState.FAILED
-    assert isinstance(result.error, TypeError)
+    assert isinstance(result.exception, TypeError)
 
 
 def build_size_dag() -> DAG:
