@@ -646,6 +646,14 @@ def defer_structured_kwargs():
     return AuditStructuredWait(task_id="wait"), {}
 
 
+def retry_named_slot():
+    @task(retries=1, map_index_template="slot-{{ ti.map_index }}")
+    def load(x):
+        raise ValueError(x)
+
+    return load.expand(x=[5]), {"map_index": 0}
+
+
 DAG_KWARGS: dict[Callable, dict[str, Any]] = {
     cron_trigger_with_interval: {
         "schedule": CronTriggerTimetable("0 0 * * *", timezone="UTC", interval=timedelta(hours=6))
@@ -709,6 +717,7 @@ SCENARIOS = [
     render_seeded_multiple_output_key,
     short_circuit_transitive_skip,
     defer_structured_kwargs,
+    retry_named_slot,
 ]
 
 

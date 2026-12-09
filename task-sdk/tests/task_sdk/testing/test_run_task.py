@@ -24,6 +24,7 @@ from unittest import mock
 
 import httpx2
 import pytest
+import time_machine
 
 from airflow.providers.standard.operators.bash import BashOperator
 from airflow.providers.standard.operators.trigger_dagrun import TriggerDagRunOperator
@@ -35,6 +36,7 @@ from airflow.sdk import (
     AssetAlias,
     BaseOperator,
     Connection,
+    Param,
     TaskInstanceState,
     Variable,
     get_current_context,
@@ -49,6 +51,7 @@ from airflow.sdk.definitions.timetables.trigger import (
     CronTriggerTimetable,
     DeltaTriggerTimetable,
 )
+from airflow.sdk.exceptions import ParamValidationError
 from airflow.sdk.execution_time.cache import SecretCache
 from airflow.sdk.execution_time.secrets import EXECUTION_API_SECRETS_ONLY_ENV
 from airflow.sdk.testing import run_task
@@ -827,3 +830,44 @@ def test_refusal_is_reported_when_a_later_step_fails(finalize):
 
     assert refused.value.__context__ is error
     assert ordinary.value is error
+
+
+def test_conf_is_checked_against_the_dag_params():
+    with DAG("dag_params", schedule=None, params={"batch": Param(1, type="integer")}):
+
+        @task(params={"batch": Param("small", type="string")})
+        def read(params=None):
+            return params["batch"]
+
+        op = read()
+
+    with pytest.raises(ParamValidationError):
+        run_task(op, conf={"batch": "large"})
+
+
+def test_run_with_no_logical_date_takes_no_data_interval():
+    with DAG("no_interval", schedule=None):
+
+        @task
+        def noop():
+            return None
+
+        op = noop()
+
+    with pytest.raises(ValueError, match="no logical date has no data interval"):
+        run_task(op, logical_date=None, data_interval=(LOGICAL_DATE, LOGICAL_DATE))
+
+
+@time_machine.travel(datetime(2026, 3, 5, 8, 30, tzinfo=UTC), tick=False)
+def test_manual_run_for_an_earlier_date_runs_now():
+    with DAG("run_after", schedule=None):
+
+        @task
+        def read(dag_run=None):
+            return [dag_run.run_after.isoformat(), dag_run.run_id]
+
+        op = read()
+
+    result = run_task(op, logical_date=datetime(2025, 1, 1, tzinfo=UTC))
+
+    assert result.return_value == ["2026-03-05T08:30:00+00:00", "manual__2026-03-05T08:30:00+00:00"]

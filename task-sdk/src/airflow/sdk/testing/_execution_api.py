@@ -175,7 +175,11 @@ class InMemoryExecutionAPI:
         return httpx2.Response(200, content=self.run_context.model_dump_json())
 
     def _accept(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
-        succeeded = json.loads(request.content).get("state") == "success"
+        payload = json.loads(request.content)
+        # The server stores the label a terminal state carries, also when it is None after a retry.
+        if "rendered_map_index" in payload:
+            self.rendered_map_index = payload["rendered_map_index"]
+        succeeded = payload.get("state") == "success"
         if succeeded and conf.getboolean("state_store", "clear_on_success", fallback=False):
             self.task_store.clear()
         return httpx2.Response(204)

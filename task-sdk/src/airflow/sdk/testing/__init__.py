@@ -184,6 +184,7 @@ def run_task(
     if dag is None:
         raise ValueError(f"Task {operator.task_id!r} is not in a Dag. Create it inside `with DAG(...)`.")
     connections = list(connections)
+    _validate_conf_against_dag_params(dag, conf or {})
     _check_arguments(
         operator,
         dag,
@@ -216,7 +217,10 @@ def run_task(
         logical_date = None if events else now
     # The server sends every date in UTC, so a test date in another zone must not change ds or ts.
     logical_date = timezone.convert_to_utc(logical_date)
-    run_after = logical_date or now
+    if logical_date is None and data_interval is not None:
+        raise ValueError("A run with no logical date has no data interval, as Airflow creates it.")
+    # A manual trigger runs now, also for an earlier logical date.
+    run_after = now
     run_type = DagRunType.ASSET_TRIGGERED if events else DagRunType.MANUAL
     interval_start, interval_end = (
         timezone.convert_to_utc(date)
@@ -347,6 +351,14 @@ def _count_mapped_instances(
         lengths = [get_length(value) for value in expand_input.value.values()]
         return None if None in lengths else math.prod(cast("list[int]", lengths))
     return get_length(expand_input.value)
+
+
+def _validate_conf_against_dag_params(dag: DAG, conf: Mapping[str, Any]) -> None:
+    """Validate conf against the Params of the Dag, as Airflow does before it creates a Dag run."""
+    params = copy.deepcopy(dag.params)
+    for key, value in conf.items():
+        params[key] = value
+    params.validate()
 
 
 def _check_arguments(
