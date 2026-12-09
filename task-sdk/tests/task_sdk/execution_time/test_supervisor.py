@@ -5231,6 +5231,26 @@ class TestInProcessTestSupervisor:
         assert isinstance(response, VariableResult)
         assert response.value == "value"
 
+    @pytest.mark.asyncio
+    async def test_inprocess_supervisor_comms_async_roundtrip(self, mocker):
+        class MinimalSupervisor(InProcessTestSupervisor):
+            def _handle_request(self, msg, log, req_id):
+                self.send_msg(VariableResult(key=msg.key, value="value"), req_id)
+
+        supervisor = MinimalSupervisor(
+            id=TI_ID,
+            pid=123,
+            process=mocker.Mock(spec=psutil.Process),
+            process_log=mocker.MagicMock(spec=FilteringBoundLogger),
+            client=mocker.MagicMock(spec=sdk_client.Client),
+        )
+        comms = InProcessSupervisorComms(supervisor=supervisor)
+        supervisor.comms = comms
+
+        response = await comms.asend(GetVariable(key="test_key"))
+
+        assert response == VariableResult(key="test_key", value="value")
+
     @pytest.fixture
     def socket_supervisor(self, mocker, socket_pair):
         """An in-process supervisor wired to a socket, as ``_setup_subprocess_socket`` leaves it."""

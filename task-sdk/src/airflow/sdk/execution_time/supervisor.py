@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import atexit
 import contextlib
 import functools
@@ -2591,6 +2592,10 @@ class InProcessSupervisorComms:
             _IN_PROCESS_RESPONSE_SINK.reset(token)
 
         return responses.popleft() if responses else None
+
+    async def asend(self, msg: BaseModel) -> BaseModel | None:
+        """Send a request from async code, on a worker thread as a task's real comms do, so the event loop keeps running."""
+        return await asyncio.to_thread(self.send, msg)
 
 
 @attrs.define
