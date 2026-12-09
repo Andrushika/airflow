@@ -48,12 +48,13 @@ from sqlalchemy import (
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column, object_session
 
+from airflow._shared import execution_api_rules
 from airflow._shared.timezones import timezone
 from airflow.models.base import Base, StringID
 from airflow.utils.sqlalchemy import CompactUUID, UtcDateTime
 
 SENTINEL_REGION_ID = UUID(int=0)
-LOOP_XCOM_PREFIX = "_airflow_loop_"
+LOOP_XCOM_PREFIX = execution_api_rules.LOOP_XCOM_PREFIX
 LOOP_DECISION_REASON_KEY = f"{LOOP_XCOM_PREFIX}decision_reason"
 LOOP_DECISION_REASON_MAX_BYTES = 512
 MAX_REGION_DEPTH = 10  # Max depth we allow at runtime

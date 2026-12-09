@@ -48,6 +48,7 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import Mapped, aliased, foreign, mapped_column, relationship
 from sqlalchemy.sql.visitors import cloned_traverse
 
+from airflow._shared import execution_api_rules
 from airflow._shared.timezones import timezone
 from airflow.models.base import COLLATION_ARGS, ID_LEN, Base, TaskInstanceDependencies
 from airflow.models.dynamic_region import SENTINEL_REGION_ID, public_region_filter
@@ -59,7 +60,7 @@ from airflow.utils.sqlalchemy import UtcDateTime, build_upsert_stmt
 
 log = logging.getLogger(__name__)
 
-EXTERNAL_CLEAR_TARGET_XCOM_KEY = "_airflow_external_clear_target"
+EXTERNAL_CLEAR_TARGET_XCOM_KEY = execution_api_rules.EXTERNAL_CLEAR_TARGET_XCOM_KEY
 """
 Key the API server records a task's reported cross-Dag clear target under, from its success report.
 

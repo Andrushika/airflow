@@ -25,6 +25,11 @@ from urllib.parse import quote
 
 import httpx2
 
+from airflow.sdk._shared.execution_api_rules import (
+    XComWriteRejected,
+    check_mapped_length,
+    check_xcom_key_writable,
+)
 from airflow.sdk.api.client import Client
 from airflow.sdk.api.datamodels._generated import (
     ConnectionResponse,
@@ -32,32 +37,25 @@ from airflow.sdk.api.datamodels._generated import (
     PrevSuccessfulDagRunResponse,
     TIRunContext,
 )
+from airflow.sdk.configuration import conf
 
 # dag_id, run_id, task_id, key, map_index
 _XComKey = tuple[str, str, str, str, int]
 
 _NOT_FOUND = {"detail": {"reason": "not_found"}}
 
-# Every route of the real Execution API, as "METHOD path", with the method that answers it here, or None
-# when this server refuses it. airflow-core's contract test fails when a real route is missing or extra,
-# and when an answered route has no scenario.
+# The routes of the real Execution API that this server answers, as "METHOD path", with the method
+# that answers each. It refuses every other route. airflow-core's contract test lists every real
+# route as answered or refused, and fails when the lists and this table disagree.
 # The first matching entry wins, so a literal path segment is listed before a parameter in its place.
-ROUTES: dict[str, str | None] = {
+ROUTES: dict[str, str] = {
     "PATCH /task-instances/{task_instance_id}/run": "_start_task_instance",
     "PATCH /task-instances/{task_instance_id}/state": "_accept",
-    # An in-process run has no supervisor loop, so nothing sends a heartbeat.
-    "PUT /task-instances/{task_instance_id}/heartbeat": None,
     "PUT /task-instances/{task_instance_id}/rtif": "_set_rendered_fields",
     "PATCH /task-instances/{task_instance_id}/rendered-map-index": "_set_rendered_map_index",
     "PATCH /task-instances/{task_instance_id}/skip-downstream": "_skip_downstream",
     "GET /task-instances/{task_instance_id}/validate-inlets-and-outlets": "_validate_assets",
-    "PATCH /task-instances/{task_instance_id}/dag-run-note": None,
     "GET /task-instances/{task_instance_id}/previous-successful-dagrun": "_get_previous_success",
-    "GET /task-instances/breadcrumbs": None,
-    "GET /task-instances/count": None,
-    "GET /task-instances/states": None,
-    "GET /task-instances/previous/{dag_id}/{task_id}": None,
-    "GET /task-reschedules/{task_instance_id}/start_date": None,
     "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}/slice": "_get_xcom_slice",
     "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}/item/{offset}": "_get_xcom_item",
     "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}": "_get_xcom",
@@ -73,45 +71,6 @@ ROUTES: dict[str, str | None] = {
     "PUT /store/ti/{task_instance_id}/{key:path}": "_set_task_state",
     "DELETE /store/ti/{task_instance_id}/{key:path}": "_delete_task_state",
     "DELETE /store/ti/{task_instance_id}": "_clear_task_state",
-    "GET /store/asset/by-name/value": None,
-    "PUT /store/asset/by-name/value": None,
-    "DELETE /store/asset/by-name/value": None,
-    "DELETE /store/asset/by-name/clear": None,
-    "GET /store/asset/by-uri/value": None,
-    "PUT /store/asset/by-uri/value": None,
-    "DELETE /store/asset/by-uri/value": None,
-    "DELETE /store/asset/by-uri/clear": None,
-    "GET /asset-events/by-asset": None,
-    "GET /asset-events/by-asset-alias": None,
-    "GET /assets/by-alias": None,
-    "GET /assets/by-name": None,
-    "GET /assets/by-uri": None,
-    "GET /connection-tests/{connection_test_id}/connection": None,
-    "PATCH /connection-tests/{connection_test_id}": None,
-    "GET /dag-runs/count": None,
-    "GET /dag-runs/previous": None,
-    "GET /dag-runs/{dag_id}/previous": None,
-    "GET /dag-runs/{dag_id}/{run_id}": None,
-    "GET /dag-runs/{dag_id}/{run_id}/state": None,
-    "POST /dag-runs/{dag_id}/{run_id}": None,
-    "POST /dag-runs/{dag_id}/{run_id}/clear": None,
-    "GET /dags/{dag_id}": None,
-    "GET /health": None,
-    "GET /health/ping": None,
-    "GET /hitlDetails/{task_instance_id}": None,
-    "PATCH /hitlDetails/{task_instance_id}": None,
-    "POST /hitlDetails/{task_instance_id}": None,
-    "PATCH /callbacks/{callback_id}/run": None,
-    "PATCH /callbacks/{callback_id}/state": None,
-    "POST /jobs": None,
-    "GET /jobs/{job_id}/bundles": None,
-    "POST /jobs/{job_id}/bundles/{bundle_name:path}/inventory": None,
-    "POST /jobs/{job_id}/complete": None,
-    "POST /jobs/{job_id}/heartbeat": None,
-    "POST /jobs/{job_id}/parse-results": None,
-    "POST /jobs/{job_id}/parse-token": None,
-    "POST /jobs/{job_id}/requested-work/{kind}/claim": None,
-    "POST /jobs/{job_id}/requested-work/{kind}/{work_id}/ack": None,
 }
 
 
@@ -134,6 +93,10 @@ def _compile_path(template: str) -> re.Pattern[str]:
     )
 
 
+def _reads_previous_iteration(request: httpx2.Request) -> bool:
+    return request.url.params.get("previous_iteration", "").lower() == "true"
+
+
 def _get_int(request: httpx2.Request, name: str) -> int | None:
     value = request.url.params.get(name)
     return None if value is None else int(value)
@@ -153,8 +116,23 @@ class InMemoryExecutionAPI:
     instead of letting the task see an answer the real server would not give.
     """
 
-    def __init__(self, dag_run: DagRun, *, max_tries: int, should_retry: bool) -> None:
-        self.run_context = TIRunContext(dag_run=dag_run, max_tries=max_tries, should_retry=should_retry)
+    def __init__(
+        self,
+        dag_run: DagRun,
+        *,
+        max_tries: int,
+        should_retry: bool,
+        mapped_tasks: dict[str, bool],
+        expanded_ti_count: int | None = None,
+    ) -> None:
+        self.run_context = TIRunContext(
+            dag_run=dag_run,
+            max_tries=max_tries,
+            should_retry=should_retry,
+            expanded_ti_count=expanded_ti_count,
+        )
+        # Whether each task of the Dag is mapped, to find the task instances that exist in this run.
+        self.mapped_tasks = mapped_tasks
         self.xcoms: dict[_XComKey, Any] = {}
         self.variables: dict[str, str] = {}
         self.connections: dict[str, ConnectionResponse] = {}
@@ -177,20 +155,29 @@ class InMemoryExecutionAPI:
     def __call__(self, request: httpx2.Request) -> httpx2.Response:
         for route, pattern, handler in self._routes:
             if route.startswith(f"{request.method} ") and (match := pattern.fullmatch(request.url.path)):
-                if handler is None:
-                    return self._refuse(request, route, reason="not implemented in memory")
                 self.answered_routes.add(route)
                 return getattr(self, handler)(match, request)
-        return self._refuse(request, None, reason="no such route")
+        return self._refuse(
+            request, f"{request.method} {request.url.path}", reason="not implemented in memory"
+        )
 
     def _refuse(self, request: httpx2.Request, route: str | None, *, reason: str) -> httpx2.Response:
         self.unhandled.append(f"{route or f'{request.method} {request.url.path}'} ({reason})")
         return httpx2.Response(501, json={"detail": {"reason": reason, "route": route}})
 
+    def raise_if_unhandled(self) -> None:
+        if self.unhandled:
+            raise NotImplementedError(
+                f"The in-memory Execution API does not support: {sorted(set(self.unhandled))}"
+            )
+
     def _start_task_instance(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(200, content=self.run_context.model_dump_json())
 
     def _accept(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+        succeeded = json.loads(request.content).get("state") == "success"
+        if succeeded and conf.getboolean("state_store", "clear_on_success", fallback=False):
+            self.task_store.clear()
         return httpx2.Response(204)
 
     def _get_previous_success(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
@@ -205,8 +192,10 @@ class InMemoryExecutionAPI:
         return httpx2.Response(204)
 
     def _skip_downstream(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
-        tasks = json.loads(request.content)["tasks"]
-        self.skipped_downstream.extend(t if isinstance(t, str) else (t[0], t[1]) for t in tasks)
+        for task in json.loads(request.content)["tasks"]:
+            target = task if isinstance(task, str) else (task[0], task[1])
+            if target not in self.skipped_downstream:
+                self.skipped_downstream.append(target)
         return httpx2.Response(204)
 
     def _validate_assets(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
@@ -228,6 +217,8 @@ class InMemoryExecutionAPI:
         )
 
     def _get_xcom_slice(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+        if _reads_previous_iteration(request):
+            return self._refuse(request, None, reason="previous_iteration is not implemented in memory")
         selected = slice(_get_int(request, "start"), _get_int(request, "stop"), _get_int(request, "step"))
         return httpx2.Response(200, json=self._get_xcom_values(match)[selected])
 
@@ -235,6 +226,8 @@ class InMemoryExecutionAPI:
         # A key that ends in "/item/<text>" reaches this route on the server too, which rejects the offset.
         if not re.fullmatch(r"-?\d+", match["offset"]):
             return httpx2.Response(422, json={"detail": "offset is not an integer"})
+        if _reads_previous_iteration(request):
+            return self._refuse(request, None, reason="previous_iteration is not implemented in memory")
         values = self._get_xcom_values(match)
         offset = int(match["offset"])
         if -len(values) <= offset < len(values):
@@ -243,7 +236,7 @@ class InMemoryExecutionAPI:
 
     def _get_xcom(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
         # This server has no loop, so it has no earlier iteration to read from.
-        if request.url.params.get("previous_iteration"):
+        if _reads_previous_iteration(request):
             return self._refuse(request, None, reason="previous_iteration is not implemented in memory")
         key = self._get_xcom_key(match, request)
         if key in self.xcoms:
@@ -263,19 +256,43 @@ class InMemoryExecutionAPI:
         return httpx2.Response(404, json=_NOT_FOUND)
 
     def _count_xcoms(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+        if _reads_previous_iteration(request):
+            return self._refuse(request, None, reason="previous_iteration is not implemented in memory")
         count = len(self._get_xcom_values(match))
         return httpx2.Response(200, headers={"Content-Range": f"map_indexes {count}"})
 
     def _set_xcom(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+        try:
+            check_xcom_key_writable(match["key"])
+            check_mapped_length(
+                match["key"],
+                _get_int(request, "mapped_length"),
+                max_map_length=conf.getint("core", "max_map_length", fallback=1024),
+            )
+        except XComWriteRejected as e:
+            return httpx2.Response(400, json={"detail": {"reason": e.reason, "message": e.message}})
+        key = self._get_xcom_key(match, request)
+        if not self._has_task_instance(key):
+            return httpx2.Response(404, json=_NOT_FOUND)
         # The client sends no body for a None value, and the server stores it as None.
-        self.xcoms[self._get_xcom_key(match, request)] = (
-            json.loads(request.content) if request.content else None
-        )
+        self.xcoms[key] = json.loads(request.content) if request.content else None
         return httpx2.Response(201, json={"message": "ok"})
 
     def _delete_xcom(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+        try:
+            check_xcom_key_writable(match["key"])
+        except XComWriteRejected as e:
+            return httpx2.Response(400, json={"detail": {"reason": e.reason, "message": e.message}})
         self.xcoms.pop(self._get_xcom_key(match, request), None)
         return httpx2.Response(200, json={"message": "ok"})
+
+    def _has_task_instance(self, key: _XComKey) -> bool:
+        """Whether the XCom key names a task instance of this run: a mapped task has map indexes from 0."""
+        dag_id, run_id, task_id, _, map_index = key
+        dag_run = self.run_context.dag_run
+        if (dag_id, run_id) != (dag_run.dag_id, dag_run.run_id) or task_id not in self.mapped_tasks:
+            return False
+        return (map_index >= 0) == self.mapped_tasks[task_id]
 
     def _get_connection(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
         if conn := self.connections.get(match["connection_id"]):

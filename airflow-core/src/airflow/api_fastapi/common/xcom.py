@@ -18,13 +18,12 @@ from __future__ import annotations
 
 from fastapi import HTTPException, status
 
-from airflow.models.dynamic_region import LOOP_XCOM_PREFIX
-from airflow.models.xcom import EXTERNAL_CLEAR_TARGET_XCOM_KEY
+from airflow._shared.execution_api_rules import XComWriteRejected, check_xcom_key_writable
 
 
 def reject_reserved_xcom_key(key: str) -> None:
     """Reject an XCom key that only Airflow writes, from what the Execution API validated."""
-    if key.startswith(LOOP_XCOM_PREFIX):
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Reserved loop XCom key")
-    if key == EXTERNAL_CLEAR_TARGET_XCOM_KEY:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Reserved XCom key")
+    try:
+        check_xcom_key_writable(key)
+    except XComWriteRejected as e:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, e.message) from e

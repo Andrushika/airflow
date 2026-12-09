@@ -651,9 +651,31 @@ def test_event_sent_through_an_alias_is_kept():
 
         op = publish()
 
-    assert [(event["source_alias_name"], event["extra"]) for event in run_task(op).outlet_events] == [
-        ("orders", {"rows": 3})
+    assert run_task(op).outlet_events == [
+        {
+            "dest_asset_key": {"name": "s3://bucket/orders", "uri": "s3://bucket/orders"},
+            "extra": {"rows": 3},
+            "source_alias_names": ["orders"],
+        }
     ]
+
+
+def test_mapped_upstream_with_multiple_outputs_stores_each_key():
+    with DAG("mapped_multiple_outputs", schedule=None):
+
+        @task(multiple_outputs=True)
+        def source(n):
+            return {"rows": n}
+
+        @task
+        def collect(rows):
+            return list(rows)
+
+        op = collect(source.expand(n=[0, 1])["rows"])
+
+    result = run_task(op, mapped_upstream={"source": [{"rows": 3}, {"rows": 4}]})
+
+    assert result.return_value == [3, 4]
 
 
 def build_api() -> InMemoryExecutionAPI:
@@ -672,7 +694,7 @@ def build_api() -> InMemoryExecutionAPI:
         consumed_asset_events=[],
         partition_key=None,
     )
-    api = InMemoryExecutionAPI(dag_run, max_tries=0, should_retry=False)
+    api = InMemoryExecutionAPI(dag_run, max_tries=0, should_retry=False, mapped_tasks={})
     api.variables.update({"a": "1", "b": "2", "c": "3"})
     return api
 
@@ -747,3 +769,61 @@ def test_dates_in_another_zone_reach_the_task_in_utc():
         "2026-01-01T17:00:00+00:00",
         "2025-12-31T17:00:00+00:00",
     ]
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/xcoms/d/r/t/k", "/xcoms/d/r/t/k/slice", "/xcoms/d/r/t/k/item/0"],
+    ids=["count", "slice", "item"],
+)
+def test_read_of_an_earlier_iteration_is_refused(path):
+    api = build_api()
+    api.xcoms["d", "r", "t", "k", 0] = 1
+    method = "HEAD" if path == "/xcoms/d/r/t/k" else "GET"
+
+    response = api(httpx2.Request(method, f"http://in-memory.invalid.{path}?previous_iteration=true"))
+
+    assert response.status_code == 501
+    assert api.unhandled
+
+
+def test_conf_of_one_call_does_not_reach_the_next():
+    with DAG("params", schedule=None, params={"n": 1}):
+
+        @task
+        def read(params=None):
+            return params["n"]
+
+        op = read()
+
+    assert run_task(op, conf={"n": 42}).return_value == 42
+    assert run_task(op).return_value == 1
+
+
+def test_task_instance_has_the_queue_of_the_task():
+    with DAG("queue", schedule=None):
+
+        @task(queue="gpu")
+        def read(ti=None):
+            return ti.queue
+
+        op = read()
+
+    assert run_task(op).return_value == "gpu"
+
+
+@mock.patch("airflow.sdk.execution_time.task_runner.finalize", autospec=True)
+def test_refusal_is_reported_when_a_later_step_fails(finalize):
+    error = RuntimeError("finalizer failed")
+    finalize.side_effect = error
+    with DAG("finalizer_error", schedule=None):
+        trigger = TriggerDagRunOperator(task_id="trigger", trigger_dag_id="other")
+        wait = WaitThenFinish(task_id="wait")
+
+    with pytest.raises(NotImplementedError, match="POST /dag-runs/") as refused:
+        run_task(trigger)
+    with pytest.raises(RuntimeError) as ordinary:
+        run_task(wait)
+
+    assert refused.value.__context__ is error
+    assert ordinary.value is error

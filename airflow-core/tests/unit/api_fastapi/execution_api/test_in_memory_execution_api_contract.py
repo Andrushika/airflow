@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -31,6 +32,7 @@ from fastapi.routing import APIRoute, iter_route_contexts
 from sqlalchemy import delete, select
 
 from airflow.api_fastapi.execution_api.routes import execution_api_router
+from airflow.configuration import conf as core_conf
 from airflow.models.asset import AssetEvent
 from airflow.models.connection import Connection
 from airflow.models.renderedtifields import RenderedTaskInstanceFields
@@ -41,6 +43,7 @@ from airflow.models.variable import Variable
 from airflow.models.xcom import XCOM_RETURN_KEY, XComModelV2
 from airflow.providers.standard.operators.bash import BashOperator
 from airflow.providers.standard.operators.empty import EmptyOperator
+from airflow.providers.standard.operators.python import PythonOperator
 from airflow.providers.standard.sensors.python import PythonSensor
 from airflow.providers.standard.triggers.temporal import TimeDeltaTrigger
 from airflow.sdk import (
@@ -55,7 +58,7 @@ from airflow.sdk import (
 )
 from airflow.sdk.api.datamodels._generated import DagRun, DagRunState, DagRunType, TaskInstance as TIModel
 from airflow.sdk.definitions.timetables.trigger import CronTriggerTimetable, DeltaTriggerTimetable
-from airflow.sdk.exceptions import AirflowSkipException
+from airflow.sdk.exceptions import AirflowSkipException, DownstreamTasksSkipped
 from airflow.sdk.execution_time.supervisor import run_task_in_process
 from airflow.sdk.execution_time.xcom import XCom
 from airflow.sdk.serde import deserialize, serialize
@@ -63,6 +66,7 @@ from airflow.sdk.testing import run_task
 from airflow.sdk.testing._execution_api import ROUTES, InMemoryExecutionAPI
 from airflow.utils.state import TaskInstanceState
 
+from tests_common.test_utils.config import conf_vars
 from tests_common.test_utils.db import clear_db_connections, clear_db_variables
 
 pytestmark = pytest.mark.db_test
@@ -388,6 +392,260 @@ def asset_schedule():
     return task(read_data_interval)(), {}
 
 
+def read_literal_expansion_count():
+    @task(retries=2)
+    def read(x, ti):
+        return [
+            x,
+            ti.map_index,
+            ti.try_number,
+            ti.max_tries,
+            ti.expanded_ti_count,
+        ]
+
+    return read.expand(x=[10, 20, 30]), {"map_index": 1}
+
+
+def render_expand_kwargs_count():
+    @task(map_index_template="{{ ti.map_index }}-of-{{ ti.expanded_ti_count }}")
+    def read(x, prefix, ti):
+        return [prefix + x, ti.rendered_map_index]
+
+    op = read.partial(prefix="file:").expand_kwargs([{"x": "a.csv"}, {"x": "b.csv"}])
+    return op, {"map_index": 1}
+
+
+def seed_return_value_collision():
+    @task(multiple_outputs=True)
+    def producer():
+        return {"return_value": "shadow", "rows": 3}
+
+    @task
+    def read(value):
+        return value
+
+    return read(producer()), {
+        "upstream": {
+            "producer": {"return_value": "shadow", "rows": 3},
+        },
+    }
+
+
+def push_reserved_loop_key():
+    @task(do_xcom_push=False)
+    def write(ti):
+        ti.xcom_push(key="_airflow_loop_probe", value=17)
+        return "done"
+
+    return write(), {}
+
+
+def delete_reserved_clear_key():
+    @task
+    def remove(ti):
+        XCom.delete(
+            key="_airflow_external_clear_target",
+            task_id=ti.task_id,
+            dag_id=ti.dag_id,
+            run_id=ti.run_id,
+        )
+        return "deleted"
+
+    return remove(), {}
+
+
+def retry_oversized_mapping_return():
+    def record_retry(context):
+        SDKVariable.set("mapping_retry", "yes")
+
+    @task(
+        retries=1,
+        retry_delay=timedelta(seconds=17),
+        on_retry_callback=record_retry,
+    )
+    def producer():
+        limit = core_conf.getint("core", "max_map_length", fallback=1024)
+        return list(range(limit + 1))
+
+    @task
+    def consume(value):
+        return value
+
+    op = producer()
+    consume.expand(value=op)
+    return op, {}
+
+
+def write_xcom_to_unmapped_slot():
+    @task
+    def write(x, ti):
+        XCom.set(
+            key="wrong_slot",
+            value=x,
+            dag_id=ti.dag_id,
+            run_id=ti.run_id,
+            task_id=ti.task_id,
+            map_index=-1,
+        )
+        return ti.xcom_pull(
+            task_ids=ti.task_id,
+            key="wrong_slot",
+            map_indexes=-1,
+        )
+
+    return write.expand(x=[11, 22]), {"map_index": 1}
+
+
+def read_store_in_success_callback():
+    override = conf_vars({("state_store", "clear_on_success"): "True"})
+    entered = False
+
+    def restore(context):
+        nonlocal entered
+        if entered:
+            override.__exit__(None, None, None)
+            entered = False
+
+    def observe(context):
+        try:
+            value = context["task_state_store"].get("checkpoint", default="missing")
+            SDKVariable.set("observed_checkpoint", value)
+        finally:
+            restore(context)
+
+    @task(
+        on_success_callback=observe,
+        on_failure_callback=restore,
+        on_retry_callback=restore,
+    )
+    def save(task_state_store):
+        nonlocal entered
+        override.__enter__()
+        entered = True
+        task_state_store.set("checkpoint", "saved")
+        return "done"
+
+    return save(), {}
+
+
+def emit_undeclared_alias():
+    @task
+    def publish(outlet_events):
+        outlet_events[AssetAlias("audit-undeclared")].add(
+            Asset("s3://bucket/audit-undeclared"),
+            extra={"rows": 3},
+        )
+
+    return publish(), {}
+
+
+def emit_duplicate_alias_event():
+    alias = AssetAlias("audit-repeat")
+    asset = Asset("s3://bucket/audit-repeat")
+
+    @task(outlets=[alias])
+    def publish(outlet_events):
+        outlet_events[alias].add(asset, extra={"rows": 3})
+        outlet_events[alias].add(asset, extra={"rows": 3})
+
+    return publish(), {}
+
+
+def emit_same_event_through_two_aliases():
+    left = AssetAlias("audit-left")
+    right = AssetAlias("audit-right")
+    asset = Asset("s3://bucket/audit-shared")
+
+    @task(outlets=[left, right])
+    def publish(outlet_events):
+        outlet_events[left].add(asset, extra={"rows": 3})
+        outlet_events[right].add(asset, extra={"rows": 3})
+
+    return publish(), {}
+
+
+def emit_alias_for_declared_asset():
+    alias = AssetAlias("audit-direct")
+    asset = Asset("s3://bucket/audit-direct")
+
+    @task(outlets=[asset, alias])
+    def publish(outlet_events):
+        outlet_events[alias].add(asset, extra={"rows": 7})
+
+    return publish(), {}
+
+
+def emit_duplicate_declared_outlets():
+    asset = Asset("s3://bucket/audit-duplicate")
+
+    @task(outlets=[asset, asset])
+    def publish():
+        return None
+
+    return publish(), {}
+
+
+def skip_duplicate_targets():
+    @task
+    def choose():
+        raise DownstreamTasksSkipped(tasks=["after", "after"])
+
+    op = choose()
+    op >> EmptyOperator(task_id="after")
+    return op, {}
+
+
+def render_seeded_multiple_output_key():
+    @task(multiple_outputs=True)
+    def producer():
+        return {"rows": 3}
+
+    def echo(value):
+        return value
+
+    upstream = producer()
+    op = PythonOperator(
+        task_id="read",
+        python_callable=echo,
+        op_kwargs={
+            "value": "{{ ti.xcom_pull(task_ids='producer', key='rows') }}",
+        },
+    )
+    upstream >> op
+    return op, {"upstream": {"producer": {"rows": 3}}}
+
+
+def short_circuit_transitive_skip():
+    @task.short_circuit(ignore_downstream_trigger_rules=True)
+    def check():
+        return False
+
+    op = check()
+    middle = EmptyOperator(task_id="middle")
+    tail = EmptyOperator(task_id="tail", trigger_rule="all_done")
+    op >> middle >> tail
+    return op, {}
+
+
+class AuditStructuredWait(BaseOperator):
+    def execute(self, context):
+        self.defer(
+            trigger=TimeDeltaTrigger(timedelta(minutes=5)),
+            method_name="finish",
+            kwargs={
+                "payload": ("a", "b"),
+                "when": LOGICAL_DATE,
+            },
+        )
+
+    def finish(self, context, event=None, payload=None, when=None):
+        return [payload, when, event]
+
+
+def defer_structured_kwargs():
+    return AuditStructuredWait(task_id="wait"), {}
+
+
 DAG_KWARGS: dict[Callable, dict[str, Any]] = {
     cron_trigger_with_interval: {
         "schedule": CronTriggerTimetable("0 0 * * *", timezone="UTC", interval=timedelta(hours=6))
@@ -434,6 +692,23 @@ SCENARIOS = [
     once,
     continuous,
     asset_schedule,
+    read_literal_expansion_count,
+    render_expand_kwargs_count,
+    seed_return_value_collision,
+    push_reserved_loop_key,
+    delete_reserved_clear_key,
+    retry_oversized_mapping_return,
+    write_xcom_to_unmapped_slot,
+    read_store_in_success_callback,
+    emit_undeclared_alias,
+    emit_duplicate_alias_event,
+    emit_same_event_through_two_aliases,
+    emit_alias_for_declared_asset,
+    emit_duplicate_declared_outlets,
+    skip_duplicate_targets,
+    render_seeded_multiple_output_key,
+    short_circuit_transitive_skip,
+    defer_structured_kwargs,
 ]
 
 
@@ -457,7 +732,15 @@ def run_in_memory(build) -> dict[str, Any]:
         "trigger": (result.trigger_classpath, result.trigger_kwargs),
         "next": (result.next_method, result.next_kwargs),
         "reschedule_date": result.reschedule_date,
-        "outlet_events": [event["extra"] for event in result.outlet_events],
+        "outlet_events": sorted(
+            (
+                event["dest_asset_key"]["name"],
+                event["dest_asset_key"]["uri"],
+                json.dumps(event["extra"], sort_keys=True),
+                tuple(event.get("source_alias_names", ())),
+            )
+            for event in result.outlet_events
+        ),
     }
 
 
@@ -474,17 +757,22 @@ def run_against_server(build, dag_maker, session, task_sdk_client) -> dict[str, 
         session.merge(previous)
     dag_run = dag_maker.create_dagrun(logical_date=LOGICAL_DATE, conf=kwargs.get("conf"))
     tis = {(ti.task_id, ti.map_index): ti for ti in dag_run.get_task_instances(session=session)}
+
+    def store_return_value(task_id: str, map_index: int, value: Any) -> None:
+        multiple_outputs = getattr(dag_maker.dag.task_dict[task_id], "multiple_outputs", False)
+        ti_id = tis[task_id, map_index].id
+        if multiple_outputs and isinstance(value, dict):
+            for key, item in value.items():
+                # The whole value replaces a "return_value" key, as the task runner writes it last.
+                if key != XCOM_RETURN_KEY:
+                    session.add(XComModelV2(key=key, value=serialize(item), task_instance_id=ti_id))
+        session.add(XComModelV2(key=XCOM_RETURN_KEY, value=serialize(value), task_instance_id=ti_id))
+
     for task_id, value in kwargs.get("upstream", {}).items():
-        session.add(
-            XComModelV2(key=XCOM_RETURN_KEY, value=serialize(value), task_instance_id=tis[task_id, -1].id)
-        )
+        store_return_value(task_id, -1, value)
     for task_id, values in kwargs.get("mapped_upstream", {}).items():
         for index, value in enumerate(values):
-            session.add(
-                XComModelV2(
-                    key=XCOM_RETURN_KEY, value=serialize(value), task_instance_id=tis[task_id, index].id
-                )
-            )
+            store_return_value(task_id, index, value)
     for key, value in kwargs.get("variables", {}).items():
         session.add(Variable(key=key, val=value))
     for conn_id, host in kwargs.get("connections", {}).items():
@@ -523,25 +811,32 @@ def run_against_server(build, dag_maker, session, task_sdk_client) -> dict[str, 
         "xcoms": {row.key: deserialize(row.value) for row in rows},
         "exception": type(outcome.error),
         "skipped": sorted(
-            t for t in operator.downstream_task_ids if after[t, -1].state == TaskInstanceState.SKIPPED
+            task_id
+            for task_id in operator.get_flat_relative_ids(upstream=False)
+            if (task_id, -1) in after and after[task_id, -1].state == TaskInstanceState.SKIPPED
         ),
         "rendered_fields": rendered.rendered_fields if rendered else {},
         # The stored value: the model falls back to the map index for display when it is not set.
         "rendered_map_index": ran._rendered_map_index,
         "variables": {row.key: row.val for row in session.scalars(select(Variable))},
         "trigger": (trigger.classpath, trigger.kwargs) if trigger else (None, None),
-        "next": (ran.next_method, ran.next_kwargs),
+        "next": (ran.next_method, deserialize(ran.next_kwargs) if ran.next_kwargs else ran.next_kwargs),
         "reschedule_date": session.scalar(
             select(TaskReschedule.reschedule_date).where(TaskReschedule.ti_id == ti_id)
         ),
-        "outlet_events": [
-            event.extra
+        "outlet_events": sorted(
+            (
+                event.asset.name,
+                event.asset.uri,
+                json.dumps(event.extra, sort_keys=True),
+                tuple(sorted(alias.name for alias in event.source_aliases)),
+            )
             for event in session.scalars(
                 select(AssetEvent).where(
                     AssetEvent.source_task_id == ran.task_id, AssetEvent.source_run_id == ran.run_id
                 )
             )
-        ],
+        ),
     }
 
 
@@ -567,6 +862,82 @@ def test_in_memory_matches_server(build, dag_maker, session, task_sdk_client):
     assert in_memory == server
 
 
+EXPECTED_ANSWERED = {
+    "PATCH /task-instances/{task_instance_id}/run",
+    "PATCH /task-instances/{task_instance_id}/state",
+    "PUT /task-instances/{task_instance_id}/rtif",
+    "PATCH /task-instances/{task_instance_id}/rendered-map-index",
+    "PATCH /task-instances/{task_instance_id}/skip-downstream",
+    "GET /task-instances/{task_instance_id}/validate-inlets-and-outlets",
+    "GET /task-instances/{task_instance_id}/previous-successful-dagrun",
+    "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}/slice",
+    "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}/item/{offset}",
+    "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}",
+    "HEAD /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}",
+    "POST /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}",
+    "DELETE /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}",
+    "GET /connections/{connection_id:path}",
+    "GET /variables/keys",
+    "GET /variables/{variable_key:path}",
+    "PUT /variables/{variable_key:path}",
+    "DELETE /variables/{variable_key:path}",
+    "GET /store/ti/{task_instance_id}/{key:path}",
+    "PUT /store/ti/{task_instance_id}/{key:path}",
+    "DELETE /store/ti/{task_instance_id}/{key:path}",
+    "DELETE /store/ti/{task_instance_id}",
+}
+
+# Every other real route. An in-process run has no supervisor loop, so nothing sends a heartbeat.
+REFUSED = {
+    "PUT /task-instances/{task_instance_id}/heartbeat",
+    "PATCH /task-instances/{task_instance_id}/dag-run-note",
+    "GET /task-instances/breadcrumbs",
+    "GET /task-instances/count",
+    "GET /task-instances/states",
+    "GET /task-instances/previous/{dag_id}/{task_id}",
+    "GET /task-reschedules/{task_instance_id}/start_date",
+    "GET /store/asset/by-name/value",
+    "PUT /store/asset/by-name/value",
+    "DELETE /store/asset/by-name/value",
+    "DELETE /store/asset/by-name/clear",
+    "GET /store/asset/by-uri/value",
+    "PUT /store/asset/by-uri/value",
+    "DELETE /store/asset/by-uri/value",
+    "DELETE /store/asset/by-uri/clear",
+    "GET /asset-events/by-asset",
+    "GET /asset-events/by-asset-alias",
+    "GET /assets/by-alias",
+    "GET /assets/by-name",
+    "GET /assets/by-uri",
+    "GET /connection-tests/{connection_test_id}/connection",
+    "PATCH /connection-tests/{connection_test_id}",
+    "GET /dag-runs/count",
+    "GET /dag-runs/previous",
+    "GET /dag-runs/{dag_id}/previous",
+    "GET /dag-runs/{dag_id}/{run_id}",
+    "GET /dag-runs/{dag_id}/{run_id}/state",
+    "POST /dag-runs/{dag_id}/{run_id}",
+    "POST /dag-runs/{dag_id}/{run_id}/clear",
+    "GET /dags/{dag_id}",
+    "GET /health",
+    "GET /health/ping",
+    "GET /hitlDetails/{task_instance_id}",
+    "PATCH /hitlDetails/{task_instance_id}",
+    "POST /hitlDetails/{task_instance_id}",
+    "PATCH /callbacks/{callback_id}/run",
+    "PATCH /callbacks/{callback_id}/state",
+    "POST /jobs",
+    "GET /jobs/{job_id}/bundles",
+    "POST /jobs/{job_id}/bundles/{bundle_name:path}/inventory",
+    "POST /jobs/{job_id}/complete",
+    "POST /jobs/{job_id}/heartbeat",
+    "POST /jobs/{job_id}/parse-results",
+    "POST /jobs/{job_id}/parse-token",
+    "POST /jobs/{job_id}/requested-work/{kind}/claim",
+    "POST /jobs/{job_id}/requested-work/{kind}/{work_id}/ack",
+}
+
+
 class RecordedAPI(InMemoryExecutionAPI):
     created: list[InMemoryExecutionAPI] = []
 
@@ -583,7 +954,7 @@ def test_every_answered_route_has_a_scenario():
         run_in_memory(build)
 
     answered = set().union(*(api.answered_routes for api in RecordedAPI.created))
-    assert answered == {route for route, handler in ROUTES.items() if handler is not None}
+    assert answered == ROUTES.keys()
 
 
 def get_real_routes() -> set[str]:
@@ -595,11 +966,13 @@ def get_real_routes() -> set[str]:
     }
 
 
-def test_every_real_route_is_marked_in_memory():
-    assert set(ROUTES) == get_real_routes()
+def test_every_real_route_is_classified():
+    assert EXPECTED_ANSWERED.isdisjoint(REFUSED)
+    assert get_real_routes() == EXPECTED_ANSWERED | REFUSED
+    assert ROUTES.keys() == EXPECTED_ANSWERED
 
 
-@pytest.mark.parametrize("route", [route for route, handler in ROUTES.items() if handler is None])
+@pytest.mark.parametrize("route", [*sorted(REFUSED), "GET /unknown/{id}"])
 def test_refused_route_names_itself(route):
     method, template = route.split(" ", 1)
     dag_run = DagRun(
@@ -617,10 +990,12 @@ def test_refused_route_names_itself(route):
         consumed_asset_events=[],
         partition_key=None,
     )
-    api = InMemoryExecutionAPI(dag_run, max_tries=0, should_retry=False)
+    api = InMemoryExecutionAPI(dag_run, max_tries=0, should_retry=False, mapped_tasks={})
     path = re.sub(r"\{[^}]+\}", "x", template)
 
     response = api(httpx2.Request(method, f"http://in-memory.invalid.{path}"))
 
     assert response.status_code == 501
-    assert response.json()["detail"]["route"] == route
+    name = f"{method} {path}"
+    assert response.json()["detail"]["route"] == name
+    assert api.unhandled == [f"{name} (not implemented in memory)"]

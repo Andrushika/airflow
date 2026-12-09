@@ -33,6 +33,7 @@ from pydantic import JsonValue
 from sqlalchemy import select
 from sqlalchemy.sql.selectable import Select
 
+from airflow._shared.execution_api_rules import XComWriteRejected, check_mapped_length
 from airflow.api_fastapi.common.dagbag import DagBagDep
 from airflow.api_fastapi.common.db.common import SessionDep
 from airflow.api_fastapi.common.xcom import reject_reserved_xcom_key
@@ -71,7 +72,7 @@ from airflow.models.task_coordinates import (
 )
 from airflow.models.taskinstance import TaskInstance
 from airflow.models.trigger import Trigger
-from airflow.models.xcom import XCOM_RETURN_KEY, XComModel, xcom_entity
+from airflow.models.xcom import XComModel, xcom_entity
 from airflow.utils.db import get_query_count
 from airflow.utils.state import TaskInstanceState
 
@@ -813,25 +814,15 @@ def set_xcom(
             },
         )
 
-    if mapped_length is not None:
-        # The scheduler only ever reads a length off the return value, so any other key is write-only.
-        if key != XCOM_RETURN_KEY:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "reason": "invalid_mapped_length_key",
-                    "message": f"mapped_length is only valid for the {XCOM_RETURN_KEY!r} key.",
-                },
-            )
-        max_map_length = conf.getint("core", "max_map_length", fallback=1024)
-        if mapped_length > max_map_length:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "reason": "unmappable_return_value_length",
-                    "message": "pushed value is too large to map as a downstream's dependency",
-                },
-            )
+    # The scheduler only ever reads a length off the return value, so any other key is write-only.
+    try:
+        check_mapped_length(
+            key, mapped_length, max_map_length=conf.getint("core", "max_map_length", fallback=1024)
+        )
+    except XComWriteRejected as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail={"reason": e.reason, "message": e.message}
+        ) from e
 
     # else:
     # TODO: Can/should we check if a client _hasn't_ provided this for an upstream of a mapped task? That

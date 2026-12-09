@@ -85,6 +85,7 @@ from sqlalchemy.sql import visitors
 from sqlalchemy.sql.elements import BindParameter, ColumnElement
 
 from airflow import settings
+from airflow._shared import execution_api_rules
 from airflow._shared.observability.metrics import stats
 from airflow._shared.observability.traces import (
     TASK_SPAN_DETAIL_LEVEL_KEY,
@@ -2685,29 +2686,22 @@ class TaskInstance(Base, LoggingMixin, BaseWorkload):
             SerializedAssetUriRef,
         )
 
-        payloads_by_asset: dict[SerializedAssetUniqueKey, list[OutletEventPayload]] = defaultdict(list)
-        for outlet_event in outlet_events:
-            # Alias-emitted events are handled separately further down via
-            # register_asset_change_for_alias, which uses the DagRun-level
-            # partition_key. Per-emission partition keys do not fan out through
-            # the alias path — emission via an alias produces one event per
-            # resolved asset, all carrying the same dag_run_partition_key.
-            if "source_alias_name" in outlet_event:
-                continue
-            asset_key = SerializedAssetUniqueKey(**outlet_event["dest_asset_key"])
-            partition_key = outlet_event.get("partition_key")
-            payloads_by_asset[asset_key].append(
-                OutletEventPayload(extra=outlet_event["extra"], partition_key=partition_key)
-            )
+        # The grouping is shared with the Task SDK's in-memory Execution API, so a test records the same
+        # events. Alias-emitted events use the DagRun-level partition_key: per-emission partition keys do
+        # not fan out through the alias path.
+        plan = execution_api_rules.plan_outlet_events(task_outlets, outlet_events)
+        payloads_by_asset: dict[SerializedAssetUniqueKey, list[OutletEventPayload]] = {
+            SerializedAssetUniqueKey(*key): [
+                OutletEventPayload(extra=extra, partition_key=partition_key)
+                for extra, partition_key in payloads
+            ]
+            for key, payloads in plan.payloads.items()
+        }
         dag_run_partition_key = ti.dag_run.partition_key
         dag_run_partition_date = ti.dag_run.partition_date
 
         callback_sink: list[Callable[[], None]] = []
-        asset_keys = {
-            SerializedAssetUniqueKey(o.name, o.uri)
-            for o in task_outlets
-            if o.type == "Asset" and o.name and o.uri
-        }
+        asset_keys = {SerializedAssetUniqueKey(*key) for key in plan.assets}
         asset_name_refs = {
             SerializedAssetNameRef(o.name) for o in task_outlets if o.type == "AssetNameRef" and o.name
         }
@@ -2812,29 +2806,13 @@ class TaskInstance(Base, LoggingMixin, BaseWorkload):
                 ti.log.debug("register event for asset uri ref %s", am)
                 _register(am, key)
 
-        def _asset_event_extras_from_aliases() -> dict[tuple[SerializedAssetUniqueKey, str, str], set[str]]:
-            d = defaultdict(set)
-            for event in outlet_events:
-                try:
-                    alias_name = event["source_alias_name"]
-                except KeyError:
-                    continue
-                if alias_name not in outlet_alias_names:
-                    continue
-                asset_key = SerializedAssetUniqueKey(**event["dest_asset_key"])
-                # fallback for backward compatibility
-                asset_extra_json = json.dumps(event.get("dest_asset_extra", {}), sort_keys=True)
-                asset_event_extra_json = json.dumps(event["extra"], sort_keys=True)
-                d[asset_key, asset_extra_json, asset_event_extra_json].add(alias_name)
-            return d
-
-        outlet_alias_names = {o.name for o in task_outlets if o.type == "AssetAlias" and o.name}
-        if outlet_alias_names and (event_extras_from_aliases := _asset_event_extras_from_aliases()):
+        if plan.from_aliases:
             for (
-                asset_key,
+                (asset_name, asset_uri),
                 asset_extra_json,
                 asset_event_extras_json,
-            ), event_aliase_names in event_extras_from_aliases.items():
+            ), event_aliase_names in plan.from_aliases.items():
+                asset_key = SerializedAssetUniqueKey(asset_name, asset_uri)
                 asset_event_extra = json.loads(asset_event_extras_json)
                 asset = SerializedAsset(
                     name=asset_key.name,

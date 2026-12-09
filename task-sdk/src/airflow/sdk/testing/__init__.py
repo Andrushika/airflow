@@ -23,10 +23,13 @@ Run one task for real in a test, without a metadata database.
 from __future__ import annotations
 
 import contextlib
+import copy
+import json
+import math
 import os
 import signal
 import threading
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence, Sized
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, cast
 
@@ -34,6 +37,7 @@ import attrs
 from uuid6 import uuid7
 
 from airflow.sdk import timezone
+from airflow.sdk._shared.execution_api_rules import plan_outlet_events
 from airflow.sdk.api.datamodels._generated import (
     AssetEventDagRunReference,
     AssetReferenceAssetEventDagRun,
@@ -46,6 +50,7 @@ from airflow.sdk.api.datamodels._generated import (
     TaskInstanceState,
 )
 from airflow.sdk.bases.xcom import XComCoordinate
+from airflow.sdk.definitions._internal.expandinput import DictOfListsExpandInput
 from airflow.sdk.definitions._internal.types import NOTSET, ArgNotSet
 from airflow.sdk.definitions.asset import AssetRef
 from airflow.sdk.definitions.mappedoperator import MappedOperator
@@ -233,7 +238,13 @@ def run_task(
         partition_key=None,
     )
     max_tries = operator.retries or 0
-    api = InMemoryExecutionAPI(dag_run, max_tries=max_tries, should_retry=try_number <= max_tries)
+    api = InMemoryExecutionAPI(
+        dag_run,
+        max_tries=max_tries,
+        should_retry=try_number <= max_tries,
+        mapped_tasks={task_id: _is_mapped(t) for task_id, t in dag.task_dict.items()},
+        expanded_ti_count=_count_mapped_instances(operator, upstream or {}, mapped_upstream or {}),
+    )
     _store_upstream_values(api, dag, dag_run.run_id, upstream or {}, mapped_upstream or {})
     api.variables.update(variables or {})
     api.previous_success = PrevSuccessfulDagRunResponse(
@@ -250,13 +261,20 @@ def run_task(
         try_number=try_number,
         map_index=map_index,
         dag_version_id=uuid7(),
+        queue=operator.queue,
     )
-    with _restore_process_state(), _read_secrets_from_execution_api_only():
-        outcome = run_task_in_process(ti=ti, task=operator, client=api.build_client())
-    if api.unhandled:
-        raise NotImplementedError(
-            f"The in-memory Execution API does not support: {sorted(set(api.unhandled))}"
-        )
+    try:
+        with (
+            _restore_process_state(),
+            _read_secrets_from_execution_api_only(),
+            _restore_params(operator, dag),
+        ):
+            outcome = run_task_in_process(ti=ti, task=operator, client=api.build_client())
+    except Exception:
+        # A refused request can make a later step fail. Name the request, which is the cause.
+        api.raise_if_unhandled()
+        raise
+    api.raise_if_unhandled()
 
     own = (operator.dag_id, dag_run.run_id, operator.task_id)
     xcoms = {
@@ -296,6 +314,39 @@ def run_task(
 
 def _is_mapped(task: Any) -> bool:
     return isinstance(task, MappedOperator) or task.get_closest_mapped_task_group() is not None
+
+
+def _count_mapped_instances(
+    operator: BaseOperator | MappedOperator,
+    upstream: Mapping[str, Any],
+    mapped_upstream: Mapping[str, Sequence[Any]],
+) -> int | None:
+    """
+    Return the number of instances of a mapped task, as the server gives it in ``expanded_ti_count``.
+
+    A length comes from a literal list, from an upstream value, or from the number of instances of a
+    mapped upstream. If a length is not known, the count is None.
+    """
+    if not isinstance(operator, MappedOperator):
+        return None
+
+    def get_length(value: Any) -> int | None:
+        if isinstance(value, PlainXComArg) and value.key == XCom.XCOM_RETURN_KEY:
+            task_id = value.operator.task_id
+            if task_id in mapped_upstream:
+                return len(mapped_upstream[task_id])
+            if isinstance(upstream.get(task_id), Sized):
+                return len(upstream[task_id])
+            return None
+        if isinstance(value, XComArg):
+            return None
+        return len(value) if isinstance(value, Sized) else None
+
+    expand_input = operator._get_specified_expand_input()
+    if isinstance(expand_input, DictOfListsExpandInput):
+        lengths = [get_length(value) for value in expand_input.value.values()]
+        return None if None in lengths else math.prod(cast("list[int]", lengths))
+    return get_length(expand_input.value)
 
 
 def _check_arguments(
@@ -367,20 +418,22 @@ def _get_data_interval(
 
 
 def _get_recorded_outlet_events(msg: SucceedTask) -> list[dict[str, Any]]:
-    """
-    Return the asset events the server records for a task that succeeded.
-
-    The task reports the assets in its ``outlets`` and the events it wrote to. The server records one
-    event for each declared asset the task did not write to, and no event for an asset it did not declare.
-    """
-    sent = list(msg.outlet_events or [])
-    recorded = [event for event in sent if "source_alias_name" in event]
-    for outlet in msg.task_outlets or []:
-        if outlet.type != "Asset":
-            continue
-        key = {"name": outlet.name, "uri": outlet.uri}
-        written = [event for event in sent if event.get("dest_asset_key") == key]
-        recorded.extend(written or [{"dest_asset_key": key, "extra": {}}])
+    """Return the asset events the server records for a task that succeeded, with the server's grouping."""
+    plan = plan_outlet_events(msg.task_outlets or [], msg.outlet_events or [])
+    recorded: list[dict[str, Any]] = []
+    for name, uri in plan.assets:
+        payloads = plan.payloads.get((name, uri)) or [({}, None)]
+        recorded.extend(
+            {"dest_asset_key": {"name": name, "uri": uri}, "extra": extra} for extra, _ in payloads
+        )
+    recorded.extend(
+        {
+            "dest_asset_key": {"name": name, "uri": uri},
+            "extra": json.loads(extra),
+            "source_alias_names": sorted(aliases),
+        }
+        for ((name, uri), _, extra), aliases in plan.from_aliases.items()
+    )
     return recorded
 
 
@@ -396,6 +449,22 @@ def _restore_process_state() -> Iterator[None]:
         for key in [key for key in os.environ if key.startswith(_CONTEXT_VARIABLE_PREFIX)]:
             del os.environ[key]
         os.environ.update(saved)
+
+
+@contextlib.contextmanager
+def _restore_params(operator: BaseOperator | MappedOperator, dag: DAG) -> Iterator[None]:
+    """
+    Run on copies of the params, so a value from ``conf`` does not stay for the next call.
+
+    Applying ``conf`` sets the value of each Param object. A worker parses the Dag again for each run,
+    so a real run never sees the value of an earlier run.
+    """
+    task_params, dag_params = operator.params, dag.params
+    operator.params, dag.params = copy.deepcopy(task_params), copy.deepcopy(dag_params)
+    try:
+        yield
+    finally:
+        operator.params, dag.params = task_params, dag_params
 
 
 @contextlib.contextmanager
@@ -427,11 +496,15 @@ def _store_upstream_values(
             coordinate, map_index, key, value
         )
 
-    for task_id, value in upstream.items():
-        store(task_id, -1, XCom.XCOM_RETURN_KEY, value)
-        if getattr(dag.task_dict.get(task_id), "multiple_outputs", False) and isinstance(value, Mapping):
+    def store_return_value(task_id: str, map_index: int, value: Any) -> None:
+        # As the task runner does: each key of a multiple_outputs dict first, then the whole value.
+        if getattr(dag.task_dict[task_id], "multiple_outputs", False) and isinstance(value, Mapping):
             for key, item in value.items():
-                store(task_id, -1, key, item)
+                store(task_id, map_index, key, item)
+        store(task_id, map_index, XCom.XCOM_RETURN_KEY, value)
+
+    for task_id, value in upstream.items():
+        store_return_value(task_id, -1, value)
     for task_id, values in mapped_upstream.items():
         for index, value in enumerate(values):
-            store(task_id, index, XCom.XCOM_RETURN_KEY, value)
+            store_return_value(task_id, index, value)
