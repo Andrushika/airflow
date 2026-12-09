@@ -19,8 +19,8 @@ Run every task of the example Dags for real and through ``run_task``, and compar
 
 Each Dag gets one real manual run: the scheduler's own state updates decide what runs next, and each
 task runs through the real Execution API and database, so it sees the XComs its upstream tasks really
-stored. The same task then runs through ``run_task`` with those upstream return values, and the two
-results are compared with the projection of ``test_in_memory_execution_api_contract``.
+stored. The same task then runs through ``run_task`` with those upstream XComs and the run's type and
+partition key, and the two results are compared with the projection of ``test_in_memory_execution_api_contract``.
 
 Set ``RUN_TASK_CORPUS_REPORT`` to a file path to also write the outcomes there as JSON.
 """
@@ -262,16 +262,31 @@ def get_return_values(session, dag_run: DagRunModel, task_id: str) -> dict[int, 
     return values
 
 
+def get_other_xcoms(session, dag_run: DagRunModel, operator: Any, return_value: Any) -> dict[str, Any]:
+    """Return the XComs an unmapped task stored, except its return value and the keys ``upstream`` stores."""
+    ti = dag_run.get_task_instance(operator.task_id, session=session)
+    if ti is None:
+        return {}
+    output_keys = set(return_value) if operator.multiple_outputs and isinstance(return_value, dict) else set()
+    rows = session.scalars(
+        select(XComModelV2).where(XComModelV2.task_instance_id == ti.id, XComModelV2.key != XCOM_RETURN_KEY)
+    )
+    return {row.key: deserialize(row.value) for row in rows if row.key not in output_keys}
+
+
 def get_upstream_values(session, dag_run: DagRunModel, operator: Any, notes: list[str]):
-    """Return the return values the real run stored for the direct upstream tasks, as run_task takes them."""
+    """Return the XComs the real run stored for the direct upstream tasks, as run_task takes them."""
     upstream: dict[str, Any] = {}
     mapped_upstream: dict[str, list[Any]] = {}
+    upstream_xcoms: dict[tuple[str, str], Any] = {}
     dag = operator.get_dag()
     for upstream_id in sorted(operator.upstream_task_ids):
         values = get_return_values(session, dag_run, upstream_id)
         if not is_mapped(dag.task_dict[upstream_id]):
             if -1 in values:
                 upstream[upstream_id] = values[-1]
+            other = get_other_xcoms(session, dag_run, dag.task_dict[upstream_id], values.get(-1))
+            upstream_xcoms.update(((upstream_id, key), value) for key, value in other.items())
             continue
         indexes = sorted(
             ti.map_index
@@ -282,7 +297,7 @@ def get_upstream_values(session, dag_run: DagRunModel, operator: Any, notes: lis
             mapped_upstream[upstream_id] = [values[index] for index in indexes]
         elif values:
             notes.append(f"mapped upstream {upstream_id!r} has return values for only {sorted(values)}")
-    return upstream, mapped_upstream
+    return upstream, mapped_upstream, upstream_xcoms
 
 
 def project_server(
@@ -370,6 +385,8 @@ def run_in_memory(operator: Any, dag_run: DagRunModel, *, map_index: int, notes:
     kwargs = {
         "logical_date": dag_run.logical_date,
         "conf": dag_run.conf or None,
+        "run_type": DagRunType(dag_run.run_type).value,
+        "partition_key": dag_run.partition_key,
         "map_index": map_index,
         "connections": get_environment_connections(),
         **kwargs,
@@ -398,7 +415,7 @@ def run_on_server(session, dag_run: DagRunModel, ti, *, server_dag, memory_dag, 
     key = (ti.task_id, ti.map_index)
     before = {(t.task_id, t.map_index): t.state for t in dag_run.get_task_instances(session=session)}
     variables = {row.key: row.val for row in session.scalars(select(Variable))}
-    upstream, mapped_upstream = get_upstream_values(
+    upstream, mapped_upstream, upstream_xcoms = get_upstream_values(
         session, dag_run, memory_dag.task_dict[ti.task_id], outcome.notes
     )
     ti_id = ti.id
@@ -439,6 +456,7 @@ def run_on_server(session, dag_run: DagRunModel, ti, *, server_dag, memory_dag, 
         notes=outcome.notes,
         upstream=upstream or None,
         mapped_upstream=mapped_upstream or None,
+        upstream_xcoms=upstream_xcoms or None,
         variables=variables or None,
     )
     return outcome

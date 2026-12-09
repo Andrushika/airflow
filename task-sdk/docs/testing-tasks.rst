@@ -58,6 +58,9 @@ What the test gives
 
 * ``upstream`` and ``mapped_upstream``: the return values of upstream tasks. For an upstream task
   with ``multiple_outputs``, give its dict, and each key is stored too.
+* ``upstream_xcoms``: XComs an upstream task pushed under another key than ``return_value``, as
+  ``{(task_id, key): value}``. For example, ``{("extract", "row_count"): 3}`` answers
+  ``ti.xcom_pull(task_ids="extract", key="row_count")``. The upstream task must not be mapped.
 * ``variables`` and ``connections``: the only Variables and Connections the task can read.
   Environment variables such as ``AIRFLOW_VAR_*``, a configured secrets backend and the secrets
   cache are not read, so the machine that runs the test cannot change its result. A subprocess
@@ -69,6 +72,14 @@ What the test gives
 * ``previous_success``: the latest earlier run of the Dag that succeeded, for templates such as
   ``prev_data_interval_end_success``.
 * ``triggering_asset_events``: the asset events that triggered the run.
+* ``run_type``: ``manual``, ``scheduled``, ``backfill`` or ``asset_triggered``. If not given, the
+  run is ``asset_triggered`` when ``triggering_asset_events`` is given, else ``manual``. A manual
+  run runs now. A scheduled or backfill run needs a logical date: its data interval starts there,
+  and it runs at the end of the interval, as the scheduler creates it. A task that checks the run
+  type, such as ``LatestOnlyOperator``, behaves as in that run. ``run_task`` raises ``ValueError``
+  for a run Airflow never creates, such as an asset-triggered run with no events.
+* ``partition_key``: the partition key of the run, for a Dag with a partitioned timetable. The
+  run's ``partition_date`` is not set, because only airflow-core decodes it from the key.
 
 What the test can assert
 ------------------------
@@ -102,9 +113,11 @@ memory. A request it does not support raises ``NotImplementedError`` that names 
 It never gets a made-up answer. Examples are a task that triggers another Dag, a task that waits
 for human input, and a task that reads the state of another Dag run.
 
-Three more cases are not supported:
+Four more cases are not supported:
 
 * A task inside a mapped task group. ``run_task`` raises ``NotImplementedError`` for it.
+* A scheduled or backfill run of a Dag with a partitioned timetable. Such a run has no logical
+  date, and only airflow-core knows when it runs. ``run_task`` raises ``NotImplementedError`` for it.
 * A task with an asset reference (``Asset.ref``) in its outlets. ``run_task`` raises
   ``NotImplementedError`` for it.
 * The ``expanded_ti_count`` template variable. Only airflow-core computes it, so it is not set.

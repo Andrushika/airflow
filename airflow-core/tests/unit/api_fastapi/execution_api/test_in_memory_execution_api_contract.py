@@ -43,6 +43,7 @@ from airflow.models.variable import Variable
 from airflow.models.xcom import XCOM_RETURN_KEY, XComModelV2
 from airflow.providers.standard.operators.bash import BashOperator
 from airflow.providers.standard.operators.empty import EmptyOperator
+from airflow.providers.standard.operators.latest_only import LatestOnlyOperator
 from airflow.providers.standard.operators.python import PythonOperator
 from airflow.providers.standard.sensors.external_task import ExternalTaskMarker
 from airflow.providers.standard.sensors.python import PythonSensor
@@ -58,7 +59,11 @@ from airflow.sdk import (
     task,
 )
 from airflow.sdk.api.datamodels._generated import DagRun, DagRunState, DagRunType, TaskInstance as TIModel
-from airflow.sdk.definitions.timetables.trigger import CronTriggerTimetable, DeltaTriggerTimetable
+from airflow.sdk.definitions.timetables.trigger import (
+    CronPartitionTimetable,
+    CronTriggerTimetable,
+    DeltaTriggerTimetable,
+)
 from airflow.sdk.exceptions import AirflowSkipException, DownstreamTasksSkipped
 from airflow.sdk.execution_time.supervisor import run_task_in_process
 from airflow.sdk.execution_time.xcom import XCom
@@ -659,7 +664,54 @@ def mark_external_task():
     return ExternalTaskMarker(task_id="mark", external_dag_id="child", external_task_id="child_task"), {}
 
 
+def read_other_key_of_upstream():
+    @task
+    def push():
+        return None
+
+    @task
+    def read(ti):
+        return [ti.xcom_pull(task_ids="push", key="report"), ti.xcom_pull(task_ids="push")]
+
+    push() >> (op := read())
+    return op, {"upstream": {"push": "done"}, "upstream_xcoms": {("push", "report"): {"pages": 2}}}
+
+
+def read_scheduled_run():
+    @task
+    def read(dag_run):
+        return [
+            dag_run.run_type,
+            dag_run.run_id.split("__")[0],
+            dag_run.logical_date.isoformat(),
+            dag_run.run_after.isoformat(),
+            dag_run.data_interval_start.isoformat(),
+            dag_run.data_interval_end.isoformat(),
+        ]
+
+    return read(), {"run_type": "scheduled", "logical_date": LOGICAL_DATE - timedelta(hours=6)}
+
+
+def latest_only_in_scheduled_run():
+    op = LatestOnlyOperator(task_id="latest_only")
+    op >> EmptyOperator(task_id="after")
+    return op, {"run_type": "scheduled"}
+
+
+def read_partition_key():
+    @task
+    def read(dag_run, partition_key):
+        return [dag_run.partition_key, partition_key]
+
+    return read(), {"logical_date": None, "partition_key": "2026-03-05T00:00:00"}
+
+
 DAG_KWARGS: dict[Callable, dict[str, Any]] = {
+    read_scheduled_run: {
+        "schedule": CronTriggerTimetable("0 0 * * *", timezone="UTC", interval=timedelta(hours=6))
+    },
+    latest_only_in_scheduled_run: {"schedule": CronTriggerTimetable("0 * * * *", timezone="UTC")},
+    read_partition_key: {"schedule": CronPartitionTimetable("0 0 * * *", timezone="UTC")},
     cron_trigger_with_interval: {
         "schedule": CronTriggerTimetable("0 0 * * *", timezone="UTC", interval=timedelta(hours=6))
     },
@@ -724,6 +776,10 @@ SCENARIOS = [
     defer_structured_kwargs,
     retry_named_slot,
     mark_external_task,
+    read_other_key_of_upstream,
+    read_scheduled_run,
+    latest_only_in_scheduled_run,
+    read_partition_key,
 ]
 
 
@@ -735,7 +791,7 @@ def run_in_memory(build) -> dict[str, Any]:
         for conn_id, host in kwargs.pop("connections", {}).items()
     ]
     with time_machine.travel(NOW, tick=False):
-        result = run_task(op, logical_date=LOGICAL_DATE, connections=connections, **kwargs)
+        result = run_task(op, connections=connections, **{"logical_date": LOGICAL_DATE, **kwargs})
     return {
         "state": result.state.value,
         "xcoms": result.xcoms,
@@ -770,7 +826,21 @@ def run_against_server(build, dag_maker, session, task_sdk_client) -> dict[str, 
         )
         previous.start_date, previous.end_date = earlier["start_date"], earlier["end_date"]
         session.merge(previous)
-    dag_run = dag_maker.create_dagrun(logical_date=LOGICAL_DATE, conf=kwargs.get("conf"))
+    logical_date = kwargs.get("logical_date", LOGICAL_DATE)
+    run_kwargs: dict[str, Any] = {"partition_key": kwargs.get("partition_key")}
+    if run_type := kwargs.get("run_type"):
+        run_kwargs["run_type"] = run_type
+    if run_type in ("scheduled", "backfill"):
+        # The run the timetable gives the scheduler for this logical date.
+        info = next(
+            info
+            for info in dag_maker.serialized_dag.iter_dagrun_infos_between(
+                logical_date - timedelta(days=1), logical_date + timedelta(days=1)
+            )
+            if info.logical_date == logical_date
+        )
+        run_kwargs.update(data_interval=info.data_interval, run_after=info.run_after)
+    dag_run = dag_maker.create_dagrun(logical_date=logical_date, conf=kwargs.get("conf"), **run_kwargs)
     tis = {(ti.task_id, ti.map_index): ti for ti in dag_run.get_task_instances(session=session)}
 
     def store_return_value(task_id: str, map_index: int, value: Any) -> None:
@@ -788,6 +858,8 @@ def run_against_server(build, dag_maker, session, task_sdk_client) -> dict[str, 
     for task_id, values in kwargs.get("mapped_upstream", {}).items():
         for index, value in enumerate(values):
             store_return_value(task_id, index, value)
+    for (task_id, key), value in kwargs.get("upstream_xcoms", {}).items():
+        session.add(XComModelV2(key=key, value=serialize(value), task_instance_id=tis[task_id, -1].id))
     for key, value in kwargs.get("variables", {}).items():
         session.add(Variable(key=key, val=value))
     for conn_id, host in kwargs.get("connections", {}).items():

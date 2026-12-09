@@ -31,13 +31,17 @@ import signal
 import threading
 from collections.abc import Iterable, Iterator, Mapping, Sequence, Sized
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import attrs
 from uuid6 import uuid7
 
 from airflow.sdk import timezone
-from airflow.sdk._shared.execution_api_rules import plan_outlet_events
+from airflow.sdk._shared.execution_api_rules import (
+    XComWriteRejected,
+    check_xcom_key_writable,
+    plan_outlet_events,
+)
 from airflow.sdk.api.datamodels._generated import (
     AssetEventDagRunReference,
     AssetReferenceAssetEventDagRun,
@@ -55,9 +59,19 @@ from airflow.sdk.definitions._internal.loop import get_enclosing_loop
 from airflow.sdk.definitions._internal.types import NOTSET, ArgNotSet
 from airflow.sdk.definitions.asset import AssetRef
 from airflow.sdk.definitions.mappedoperator import MappedOperator
-from airflow.sdk.definitions.timetables.assets import AssetTriggeredTimetable
+from airflow.sdk.definitions.timetables.assets import (
+    AssetOrTimeSchedule,
+    AssetTriggeredTimetable,
+    PartitionedAssetTimetable,
+    PartitionedAtRuntime,
+)
+from airflow.sdk.definitions.timetables.events import EventsTimetable
 from airflow.sdk.definitions.timetables.simple import ContinuousTimetable, NullTimetable, OnceTimetable
-from airflow.sdk.definitions.timetables.trigger import CronTriggerTimetable, DeltaTriggerTimetable
+from airflow.sdk.definitions.timetables.trigger import (
+    CronPartitionTimetable,
+    CronTriggerTimetable,
+    DeltaTriggerTimetable,
+)
 from airflow.sdk.definitions.xcom_arg import PlainXComArg, XComArg
 from airflow.sdk.execution_time.cache import SecretCache
 from airflow.sdk.execution_time.comms import DeferTask, RescheduleTask, SucceedTask, XComResult
@@ -76,6 +90,9 @@ _CONTEXT_VARIABLE_PREFIX = "AIRFLOW_CTX_"
 # A manual run of a Dag with one of these has a data interval that starts and ends at its logical date.
 _EXACT_INTERVAL_TIMETABLES = (NullTimetable, OnceTimetable, ContinuousTimetable, AssetTriggeredTimetable)
 _PREVIOUS_SUCCESS_KEYS = frozenset(PrevSuccessfulDagRunResponse.model_fields)
+_TIMETABLE_RUN_TYPES = (DagRunType.SCHEDULED, DagRunType.BACKFILL)
+# The width of the partition_key column, airflow.models.base.ID_LEN in airflow-core.
+_PARTITION_KEY_MAX_LENGTH = 250
 
 
 @attrs.define(frozen=True)
@@ -139,6 +156,9 @@ def run_task(
     map_index: int = -1,
     try_number: int = 1,
     triggering_asset_events: Mapping[Asset, Sequence[Mapping[str, Any]]] | None = None,
+    upstream_xcoms: Mapping[tuple[str, str], Any] | None = None,
+    run_type: Literal["manual", "scheduled", "backfill", "asset_triggered"] | None = None,
+    partition_key: str | None = None,
 ) -> TaskTestResult:
     """
     Run one try of one task instance through the real Task SDK runner, answering its requests in memory.
@@ -158,6 +178,9 @@ def run_task(
         must be in a Dag.
     :param upstream: Return values of upstream tasks, by task id. For a task with
         ``multiple_outputs``, each key of its dict is stored too.
+    :param upstream_xcoms: Other XComs of upstream tasks, as ``{(task_id, key): value}``. The task
+        must not be mapped, and the key must not be ``return_value``: that is the value in
+        ``upstream``.
     :param mapped_upstream: Return values of mapped upstream tasks, one per map index, by task id.
     :param variables: Variable values, by key.
     :param connections: Connections the task can look up by ``conn_id``.
@@ -166,12 +189,19 @@ def run_task(
         now, or ``None`` for a run that asset events triggered.
     :param data_interval: The run's data interval. Needed when the Dag's timetable computes it in a
         way only airflow-core knows, such as a cron schedule with ``create_cron_data_intervals``.
+        A scheduled or backfill run's data interval starts at its logical date.
     :param previous_success: The latest earlier run of the Dag that succeeded, as its
         ``data_interval_start``, ``data_interval_end``, ``start_date`` and ``end_date``. If not given,
         there is no such run.
     :param map_index: The map index of the task instance to run.
     :param try_number: The attempt to run, which decides between ``up_for_retry`` and ``failed``.
     :param triggering_asset_events: The ``extra`` of each asset event that triggered the run.
+    :param run_type: The type of the run. If not given, it is ``asset_triggered`` when
+        ``triggering_asset_events`` is given, else ``manual``. A manual or asset-triggered run runs
+        now. A scheduled or backfill run runs at the end of its data interval, as the scheduler
+        creates it, and needs a logical date.
+    :param partition_key: The run's partition key. The Dag's timetable must be partitioned. The
+        run's ``partition_date`` is not set: only airflow-core decodes it from the key.
     """
     if threading.current_thread() is not threading.main_thread():
         raise RuntimeError("run_task must be called from the main thread")
@@ -190,6 +220,7 @@ def run_task(
         operator,
         dag,
         upstream=upstream or {},
+        upstream_xcoms=upstream_xcoms or {},
         mapped_upstream=mapped_upstream or {},
         variables=variables or {},
         connections=connections,
@@ -214,33 +245,48 @@ def run_task(
         for asset, extras in (triggering_asset_events or {}).items()
         for extra in extras
     ]
+    if run_type is not None:
+        dag_run_type = DagRunType(run_type)
+    else:
+        dag_run_type = DagRunType.ASSET_TRIGGERED if events else DagRunType.MANUAL
     if isinstance(logical_date, ArgNotSet):
-        logical_date = None if events else now
+        logical_date = None if dag_run_type == DagRunType.ASSET_TRIGGERED else now
     # The server sends every date in UTC, so a test date in another zone must not change ds or ts.
     logical_date = timezone.convert_to_utc(logical_date)
     if logical_date is None and data_interval is not None:
         raise ValueError("A run with no logical date has no data interval, as Airflow creates it.")
-    # A manual trigger runs now, also for an earlier logical date.
-    run_after = now
-    run_type = DagRunType.ASSET_TRIGGERED if events else DagRunType.MANUAL
+    _check_run(dag, dag_run_type, logical_date=logical_date, has_events=bool(events))
+    _check_partition_key(dag, partition_key)
     interval_start, interval_end = (
         timezone.convert_to_utc(date)
-        for date in _get_data_interval(dag.timetable, logical_date, data_interval)
+        for date in _get_data_interval(dag.timetable, logical_date, data_interval, dag_run_type)
     )
+    if dag_run_type in _TIMETABLE_RUN_TYPES:
+        # A timetable gives the scheduler a run whose logical date starts its data interval and that
+        # runs at its end: DagRunInfo in airflow-core's airflow/timetables/base.py.
+        if interval_start != logical_date:
+            raise ValueError(
+                f"A {dag_run_type.value} run's data interval starts at its logical date, "
+                f"got {interval_start} for {logical_date}"
+            )
+        run_after = cast("datetime", interval_end)
+    else:
+        # A manual trigger runs now, also for an earlier logical date.
+        run_after = now
     dag_run = DagRun(
         dag_id=operator.dag_id,
-        run_id=f"{run_type.value}__{run_after.isoformat()}",
+        run_id=f"{dag_run_type.value}__{run_after.isoformat()}",
         logical_date=logical_date,
         data_interval_start=interval_start,
         data_interval_end=interval_end,
         run_after=run_after,
         start_date=now,
         end_date=None,
-        run_type=run_type,
+        run_type=dag_run_type,
         state=DagRunState.RUNNING,
         conf=dict(conf or {}),
         consumed_asset_events=events,
-        partition_key=None,
+        partition_key=partition_key,
     )
     max_tries = operator.retries or 0
     api = InMemoryExecutionAPI(
@@ -251,7 +297,9 @@ def run_task(
         task_coordinates=(operator.task_id, map_index),
         expanded_ti_count=_count_mapped_instances(operator, upstream or {}, mapped_upstream or {}),
     )
-    _store_upstream_values(api, dag, dag_run.run_id, upstream or {}, mapped_upstream or {})
+    _store_upstream_values(
+        api, dag, dag_run.run_id, upstream or {}, mapped_upstream or {}, upstream_xcoms or {}
+    )
     api.variables.update(variables or {})
     api.previous_success = PrevSuccessfulDagRunResponse(
         **{key: timezone.convert_to_utc(date) for key, date in (previous_success or {}).items()}
@@ -368,6 +416,7 @@ def _check_arguments(
     dag: DAG,
     *,
     upstream: Mapping[str, Any],
+    upstream_xcoms: Mapping[tuple[str, str], Any],
     mapped_upstream: Mapping[str, Sequence[Any]],
     variables: Mapping[str, str],
     connections: Sequence[Connection],
@@ -398,6 +447,21 @@ def _check_arguments(
             if _is_mapped(dag.task_dict[task_id]) != mapped:
                 other = "upstream" if mapped else "mapped_upstream"
                 raise ValueError(f"{task_id!r} is {'not ' if mapped else ''}mapped, so it belongs in {other}")
+    for task_id, key in upstream_xcoms:
+        if task_id == operator.task_id:
+            raise ValueError(f"upstream_xcoms names {task_id!r}, the task that runs")
+        if task_id not in dag.task_dict:
+            raise ValueError(f"upstream_xcoms names {task_id!r}, which is not a task of Dag {dag.dag_id!r}")
+        if _is_mapped(dag.task_dict[task_id]):
+            raise ValueError(f"{task_id!r} is mapped, and upstream_xcoms takes only tasks that are not")
+        if key == XCom.XCOM_RETURN_KEY:
+            raise ValueError(f"Give the return value of {task_id!r} in upstream, not in upstream_xcoms")
+        try:
+            check_xcom_key_writable(key)
+        except XComWriteRejected as e:
+            raise ValueError(f"upstream_xcoms key {key!r} is reserved: {e.message}") from None
+        if key in _get_multiple_output_keys(dag.task_dict[task_id], upstream.get(task_id)):
+            raise ValueError(f"upstream already gives key {key!r} of {task_id!r} through multiple_outputs")
     if not_text := sorted(key for key, value in variables.items() if not isinstance(value, str)):
         raise TypeError(
             f"Variables hold text. Serialize the value of {not_text} first, as Variable.set does."
@@ -413,16 +477,92 @@ def _check_arguments(
         raise ValueError(f"triggering_asset_events has no event for {no_events}")
 
 
+def _is_partitioned(timetable: Any) -> bool:
+    """Whether airflow-core's form of the timetable sets ``partitioned``."""
+    return isinstance(timetable, (CronPartitionTimetable, PartitionedAssetTimetable))
+
+
+def _is_periodic(timetable: Any) -> bool:
+    """Whether airflow-core's form of the timetable sets ``periodic``, which a backfill needs."""
+    if isinstance(timetable, AssetOrTimeSchedule):
+        return _is_periodic(timetable.timetable)
+    return not isinstance(
+        timetable,
+        (NullTimetable, OnceTimetable, ContinuousTimetable, PartitionedAtRuntime, AssetTriggeredTimetable),
+    )
+
+
+def _check_run(dag: DAG, run_type: DagRunType, *, logical_date: datetime | None, has_events: bool) -> None:
+    """Reject a run type, logical date and asset events that no Airflow component creates together."""
+    timetable = dag.timetable
+    if run_type == DagRunType.ASSET_TRIGGERED:
+        if not has_events:
+            raise ValueError("An asset-triggered run needs triggering_asset_events")
+        if logical_date is not None:
+            raise ValueError("Airflow creates an asset-triggered run with no logical date")
+    elif has_events and not (run_type == DagRunType.SCHEDULED and timetable.asset_gated):
+        raise ValueError(f"A {run_type.value} run of Dag {dag.dag_id!r} has no triggering asset events")
+    if run_type not in _TIMETABLE_RUN_TYPES:
+        return
+    if _is_partitioned(timetable):
+        raise NotImplementedError(
+            f"run_task does not support a {run_type.value} run of a partitioned Dag: "
+            "it has no logical date, and only airflow-core knows when it runs"
+        )
+    if logical_date is None:
+        raise ValueError(f"Airflow gives a {run_type.value} run of Dag {dag.dag_id!r} a logical date")
+    name = type(timetable).__name__
+    if run_type == DagRunType.SCHEDULED and (
+        not timetable.can_be_scheduled or type(timetable) is AssetTriggeredTimetable
+    ):
+        raise ValueError(f"The scheduler creates no scheduled run for a Dag with {name}")
+    if run_type == DagRunType.BACKFILL and not _is_periodic(timetable):
+        raise ValueError(f"Airflow does not backfill a Dag with {name}, which is not periodic")
+
+
+def _check_partition_key(dag: DAG, partition_key: str | None) -> None:
+    """Reject a partition key as airflow-core's ``SerializedDAG.validate_partition_key`` does."""
+    if partition_key is None:
+        return
+    if not _is_partitioned(dag.timetable) and not dag.timetable.partitioned_at_runtime:
+        raise ValueError(f"Dag {dag.dag_id!r} is not a partitioned Dag and does not accept a partition_key")
+    if not isinstance(partition_key, str):
+        raise TypeError(f"partition_key is a str, got {type(partition_key).__name__}")
+    if not partition_key.strip():
+        raise ValueError("partition_key must not be empty or whitespace-only")
+    if len(partition_key) > _PARTITION_KEY_MAX_LENGTH:
+        raise ValueError(
+            f"partition_key must be at most {_PARTITION_KEY_MAX_LENGTH} characters, got {len(partition_key)}"
+        )
+
+
+def _get_multiple_output_keys(task: Any, value: Any) -> set[str]:
+    """Return the keys the task runner stores from a ``multiple_outputs`` return value."""
+    if getattr(task, "multiple_outputs", False) and isinstance(value, Mapping):
+        return set(value)
+    return set()
+
+
 def _get_data_interval(
-    timetable: object,
+    timetable: Any,
     logical_date: datetime | None,
     data_interval: tuple[datetime, datetime] | None,
+    run_type: DagRunType,
 ) -> tuple[datetime | None, datetime | None]:
     if data_interval is not None:
         return data_interval
     if logical_date is None:
         return None, None
     # A subclass can compute the interval in another way, so only these exact classes count.
+    if run_type in _TIMETABLE_RUN_TYPES:
+        if type(timetable) in (OnceTimetable, EventsTimetable):
+            return logical_date, logical_date
+        if type(timetable) is CronTriggerTimetable or type(timetable) is DeltaTriggerTimetable:
+            return logical_date, logical_date + timetable.interval
+        raise ValueError(
+            f"Only airflow-core can compute the data interval of a {run_type.value} run for "
+            f"{type(timetable).__name__}. Pass data_interval=(start, end)."
+        )
     if type(timetable) in _EXACT_INTERVAL_TIMETABLES:
         return logical_date, logical_date
     if type(timetable) is CronTriggerTimetable or type(timetable) is DeltaTriggerTimetable:
@@ -505,6 +645,7 @@ def _store_upstream_values(
     run_id: str,
     upstream: Mapping[str, Any],
     mapped_upstream: Mapping[str, Sequence[Any]],
+    upstream_xcoms: Mapping[tuple[str, str], Any],
 ) -> None:
     def store(task_id: str, map_index: int, key: str, value: Any) -> None:
         coordinate = XComCoordinate(dag_id=dag.dag_id, run_id=run_id, task_id=task_id)
@@ -514,9 +655,8 @@ def _store_upstream_values(
 
     def store_return_value(task_id: str, map_index: int, value: Any) -> None:
         # As the task runner does: each key of a multiple_outputs dict first, then the whole value.
-        if getattr(dag.task_dict[task_id], "multiple_outputs", False) and isinstance(value, Mapping):
-            for key, item in value.items():
-                store(task_id, map_index, key, item)
+        for key in _get_multiple_output_keys(dag.task_dict[task_id], value):
+            store(task_id, map_index, key, value[key])
         store(task_id, map_index, XCom.XCOM_RETURN_KEY, value)
 
     for task_id, value in upstream.items():
@@ -524,3 +664,5 @@ def _store_upstream_values(
     for task_id, values in mapped_upstream.items():
         for index, value in enumerate(values):
             store_return_value(task_id, index, value)
+    for (task_id, key), value in upstream_xcoms.items():
+        store(task_id, -1, key, value)

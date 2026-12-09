@@ -23,6 +23,7 @@ from datetime import UTC, datetime, timedelta, timezone
 from unittest import mock
 
 import httpx2
+import pendulum
 import pytest
 import time_machine
 
@@ -44,8 +45,14 @@ from airflow.sdk import (
     task_group,
 )
 from airflow.sdk.api.datamodels._generated import DagRun, DagRunState, DagRunType
-from airflow.sdk.definitions.timetables.assets import AssetOrTimeSchedule
+from airflow.sdk.definitions.timetables.assets import (
+    AssetAndTimeSchedule,
+    AssetOrTimeSchedule,
+    PartitionedAtRuntime,
+)
+from airflow.sdk.definitions.timetables.events import EventsTimetable
 from airflow.sdk.definitions.timetables.interval import CronDataIntervalTimetable
+from airflow.sdk.definitions.timetables.simple import OnceTimetable
 from airflow.sdk.definitions.timetables.trigger import (
     CronPartitionTimetable,
     CronTriggerTimetable,
@@ -888,3 +895,309 @@ def test_task_inside_a_task_loop_is_not_supported():
 
     with pytest.raises(NotImplementedError, match="task loop"):
         run_task(dag.get_task("accumulate.increment"))
+
+
+def build_reader_of_other_keys():
+    @task
+    def push():
+        return None
+
+    @task(multiple_outputs=True)
+    def stats():
+        return {"rows": 0}
+
+    @task
+    def read(ti):
+        return [
+            ti.xcom_pull(task_ids="push", key="report"),
+            ti.xcom_pull(task_ids="push"),
+            ti.xcom_pull(task_ids="stats", key="rows"),
+            ti.xcom_pull(task_ids="stats", key="note"),
+        ]
+
+    [push(), stats()] >> (op := read())
+    return op
+
+
+def test_upstream_xcoms_gives_other_keys():
+    with DAG("upstream_xcoms", schedule=None):
+        op = build_reader_of_other_keys()
+
+    result = run_task(
+        op,
+        upstream={"push": "done", "stats": {"rows": 3}},
+        upstream_xcoms={("push", "report"): {"pages": 2}, ("stats", "note"): "checked"},
+    )
+
+    assert result.return_value == [{"pages": 2}, "done", 3, "checked"]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        pytest.param({"upstream_xcoms": {("read", "k"): 1}}, "the task that runs", id="own"),
+        pytest.param({"upstream_xcoms": {("psh", "k"): 1}}, "not a task of Dag", id="typo"),
+        pytest.param({"upstream_xcoms": {("each", "k"): 1}}, "is mapped", id="mapped"),
+        pytest.param({"upstream_xcoms": {("push", "return_value"): 1}}, "in upstream", id="return-value"),
+        pytest.param({"upstream_xcoms": {("push", "_airflow_loop_count"): 1}}, "is reserved", id="loop-key"),
+        pytest.param(
+            {"upstream_xcoms": {("push", "_airflow_external_clear_target"): 1}},
+            "is reserved",
+            id="clear-key",
+        ),
+        pytest.param(
+            {"upstream": {"stats": {"rows": 3}}, "upstream_xcoms": {("stats", "rows"): 4}},
+            "through multiple_outputs",
+            id="multiple-outputs-key",
+        ),
+    ],
+)
+def test_upstream_xcoms_that_cannot_describe_a_real_run_is_rejected(kwargs, message):
+    with DAG("upstream_xcoms", schedule=None):
+        op = build_reader_of_other_keys()
+
+        @task
+        def each(x):
+            return x
+
+        each.expand(x=[1, 2]) >> op
+
+    with pytest.raises(ValueError, match=message):
+        run_task(op, **kwargs)
+
+
+def read_run(dag_run):
+    return [
+        dag_run.run_type,
+        dag_run.run_id.split("__")[0],
+        dag_run.logical_date and dag_run.logical_date.isoformat(),
+        dag_run.run_after.isoformat(),
+        dag_run.data_interval_start and dag_run.data_interval_start.isoformat(),
+        dag_run.data_interval_end and dag_run.data_interval_end.isoformat(),
+    ]
+
+
+NOW = datetime(2026, 3, 5, 8, 30, tzinfo=UTC)
+CRON_WITH_INTERVAL = CronTriggerTimetable("0 0 * * *", timezone="UTC", interval=timedelta(hours=6))
+
+
+@pytest.mark.parametrize(
+    ("schedule", "kwargs", "expected"),
+    [
+        pytest.param(
+            None,
+            {"logical_date": LOGICAL_DATE},
+            ["manual", "manual", "2026-03-05T00:00:00+00:00", "2026-03-05T08:30:00+00:00"]
+            + ["2026-03-05T00:00:00+00:00"] * 2,
+            id="manual-by-default",
+        ),
+        pytest.param(
+            CRON_WITH_INTERVAL,
+            {"run_type": "scheduled", "logical_date": LOGICAL_DATE},
+            ["scheduled", "scheduled", "2026-03-05T00:00:00+00:00", "2026-03-05T06:00:00+00:00"]
+            + ["2026-03-05T00:00:00+00:00", "2026-03-05T06:00:00+00:00"],
+            id="scheduled-cron-trigger",
+        ),
+        pytest.param(
+            DeltaTriggerTimetable(timedelta(hours=1)),
+            {"run_type": "backfill", "logical_date": LOGICAL_DATE},
+            ["backfill", "backfill", "2026-03-05T00:00:00+00:00", "2026-03-05T00:00:00+00:00"]
+            + ["2026-03-05T00:00:00+00:00"] * 2,
+            id="backfill-delta-trigger",
+        ),
+        pytest.param(
+            "@once",
+            {"run_type": "scheduled", "logical_date": LOGICAL_DATE},
+            ["scheduled", "scheduled"] + ["2026-03-05T00:00:00+00:00"] * 4,
+            id="scheduled-once",
+        ),
+        pytest.param(
+            EventsTimetable(event_dates=[pendulum.instance(LOGICAL_DATE)]),
+            {"run_type": "scheduled", "logical_date": LOGICAL_DATE},
+            ["scheduled", "scheduled"] + ["2026-03-05T00:00:00+00:00"] * 4,
+            id="scheduled-events",
+        ),
+        pytest.param(
+            CronDataIntervalTimetable("0 0 * * *", timezone="UTC"),
+            {
+                "run_type": "scheduled",
+                "logical_date": LOGICAL_DATE,
+                "data_interval": (LOGICAL_DATE, LOGICAL_DATE + timedelta(days=1)),
+            },
+            ["scheduled", "scheduled", "2026-03-05T00:00:00+00:00", "2026-03-06T00:00:00+00:00"]
+            + ["2026-03-05T00:00:00+00:00", "2026-03-06T00:00:00+00:00"],
+            id="scheduled-given-interval",
+        ),
+        pytest.param(
+            [Asset("s3://in")],
+            {"run_type": "asset_triggered", "triggering_asset_events": {Asset("s3://in"): [{}]}},
+            ["asset_triggered", "asset_triggered", None, "2026-03-05T08:30:00+00:00", None, None],
+            id="asset-triggered",
+        ),
+    ],
+)
+@time_machine.travel(NOW, tick=False)
+def test_run_type(schedule, kwargs, expected):
+    with DAG("run_type", schedule=schedule):
+        op = task(read_run)()
+
+    assert run_task(op, **kwargs).return_value == expected
+
+
+@time_machine.travel(NOW, tick=False)
+def test_scheduled_run_of_an_asset_gated_dag_has_events():
+    schedule = AssetAndTimeSchedule(
+        timetable=CronTriggerTimetable("0 0 * * *", timezone="UTC"), assets=[Asset("s3://in")]
+    )
+    with DAG("asset_gated", schedule=schedule):
+
+        @task
+        def read(triggering_asset_events, dag_run):
+            return [dag_run.run_type, [e.extra for e in triggering_asset_events[Asset("s3://in")]]]
+
+        op = read()
+
+    result = run_task(
+        op,
+        run_type="scheduled",
+        logical_date=LOGICAL_DATE,
+        data_interval=(LOGICAL_DATE, LOGICAL_DATE),
+        triggering_asset_events={Asset("s3://in"): [{"rows": 1}]},
+    )
+
+    assert result.return_value == ["scheduled", [{"rows": 1}]]
+
+
+EVENTS = {Asset("s3://in"): [{"rows": 1}]}
+
+
+@pytest.mark.parametrize(
+    ("schedule", "kwargs", "error", "message"),
+    [
+        pytest.param(
+            None, {"run_type": "asset_triggered"}, ValueError, "needs triggering_asset_events", id="no-events"
+        ),
+        pytest.param(
+            [Asset("s3://in")],
+            {"triggering_asset_events": EVENTS, "logical_date": LOGICAL_DATE},
+            ValueError,
+            "asset-triggered run with no logical date",
+            id="asset-triggered-with-logical-date",
+        ),
+        pytest.param(
+            None,
+            {"run_type": "manual", "triggering_asset_events": EVENTS},
+            ValueError,
+            "has no triggering asset events",
+            id="manual-with-events",
+        ),
+        pytest.param(
+            CRON_WITH_INTERVAL,
+            {"run_type": "scheduled", "triggering_asset_events": EVENTS},
+            ValueError,
+            "has no triggering asset events",
+            id="scheduled-with-events-not-asset-gated",
+        ),
+        pytest.param(
+            CRON_WITH_INTERVAL,
+            {"run_type": "scheduled", "logical_date": None},
+            ValueError,
+            "a logical date",
+            id="scheduled-without-logical-date",
+        ),
+        pytest.param(
+            None, {"run_type": "scheduled"}, ValueError, "no scheduled run for", id="scheduled-no-schedule"
+        ),
+        pytest.param(
+            [Asset("s3://in")],
+            {"run_type": "scheduled"},
+            ValueError,
+            "no scheduled run for",
+            id="scheduled-asset-schedule",
+        ),
+        pytest.param(
+            "@once", {"run_type": "backfill"}, ValueError, "not periodic", id="backfill-not-periodic"
+        ),
+        pytest.param(
+            AssetOrTimeSchedule(timetable=OnceTimetable(), assets=[Asset("s3://in")]),
+            {"run_type": "backfill"},
+            ValueError,
+            "not periodic",
+            id="backfill-asset-or-once",
+        ),
+        pytest.param(
+            CronPartitionTimetable("0 0 * * *", timezone="UTC"),
+            {"run_type": "scheduled"},
+            NotImplementedError,
+            "partitioned Dag",
+            id="scheduled-partitioned",
+        ),
+        pytest.param(
+            CRON_WITH_INTERVAL,
+            {
+                "run_type": "scheduled",
+                "logical_date": LOGICAL_DATE,
+                "data_interval": (LOGICAL_DATE - timedelta(hours=6), LOGICAL_DATE),
+            },
+            ValueError,
+            "starts at its logical date",
+            id="scheduled-interval-not-at-logical-date",
+        ),
+        pytest.param(
+            CronDataIntervalTimetable("0 0 * * *", timezone="UTC"),
+            {"run_type": "backfill", "logical_date": LOGICAL_DATE},
+            ValueError,
+            "data interval of a backfill run",
+            id="backfill-interval-only-core-knows",
+        ),
+    ],
+)
+def test_run_airflow_never_creates_is_rejected(schedule, kwargs, error, message):
+    with DAG("run_type", schedule=schedule):
+        op = task(read_run)()
+
+    with pytest.raises(error, match=message):
+        run_task(op, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "schedule",
+    [
+        pytest.param(CronPartitionTimetable("0 0 * * *", timezone="UTC"), id="cron-partition"),
+        pytest.param(PartitionedAtRuntime(), id="partitioned-at-runtime"),
+    ],
+)
+def test_partition_key(schedule):
+    with DAG("partition", schedule=schedule):
+
+        @task
+        def read(dag_run, partition_key):
+            return [dag_run.partition_key, partition_key]
+
+        op = read()
+
+    result = run_task(op, logical_date=None, partition_key="2026-03-05T00:00:00")
+
+    assert result.return_value == ["2026-03-05T00:00:00", "2026-03-05T00:00:00"]
+
+
+@pytest.mark.parametrize(
+    ("schedule", "partition_key", "error", "message"),
+    [
+        pytest.param(None, "2026-03-05", ValueError, "not a partitioned Dag", id="not-partitioned"),
+        pytest.param(PartitionedAtRuntime(), 20260305, TypeError, "partition_key is a str", id="not-str"),
+        pytest.param(PartitionedAtRuntime(), "  ", ValueError, "empty or whitespace", id="blank"),
+        pytest.param(PartitionedAtRuntime(), "k" * 251, ValueError, "at most 250", id="too-long"),
+    ],
+)
+def test_partition_key_airflow_refuses_is_rejected(schedule, partition_key, error, message):
+    with DAG("partition", schedule=schedule):
+
+        @task
+        def noop():
+            return None
+
+        op = noop()
+
+    with pytest.raises(error, match=message):
+        run_task(op, logical_date=None, partition_key=partition_key)
