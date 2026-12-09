@@ -871,3 +871,20 @@ def test_manual_run_for_an_earlier_date_runs_now():
     result = run_task(op, logical_date=datetime(2025, 1, 1, tzinfo=UTC))
 
     assert result.return_value == ["2026-03-05T08:30:00+00:00", "manual__2026-03-05T08:30:00+00:00"]
+
+
+def test_task_inside_a_task_loop_is_not_supported():
+    with DAG("loop", schedule=None) as dag:
+
+        @task_group
+        def accumulate():
+            @task
+            def increment(*, loop):
+                return 1
+
+            increment()
+
+        accumulate.loop(max_iterations=2)
+
+    with pytest.raises(NotImplementedError, match="task loop"):
+        run_task(dag.get_task("accumulate.increment"))

@@ -26,6 +26,7 @@ from urllib.parse import quote
 import httpx2
 
 from airflow.sdk._shared.execution_api_rules import (
+    EXTERNAL_CLEAR_TARGET_XCOM_KEY,
     XComWriteRejected,
     check_mapped_length,
     check_xcom_key_writable,
@@ -123,6 +124,7 @@ class InMemoryExecutionAPI:
         max_tries: int,
         should_retry: bool,
         mapped_tasks: dict[str, bool],
+        task_coordinates: tuple[str, int] = ("", -1),
         expanded_ti_count: int | None = None,
     ) -> None:
         self.run_context = TIRunContext(
@@ -133,6 +135,8 @@ class InMemoryExecutionAPI:
         )
         # Whether each task of the Dag is mapped, to find the task instances that exist in this run.
         self.mapped_tasks = mapped_tasks
+        # The task id and map index of the task instance this server runs.
+        self.task_coordinates = task_coordinates
         self.xcoms: dict[_XComKey, Any] = {}
         self.variables: dict[str, str] = {}
         self.connections: dict[str, ConnectionResponse] = {}
@@ -180,6 +184,13 @@ class InMemoryExecutionAPI:
         if "rendered_map_index" in payload:
             self.rendered_map_index = payload["rendered_map_index"]
         succeeded = payload.get("state") == "success"
+        if succeeded and (target := payload.get("external_clear_target")) is not None:
+            # Tasks cannot write this key, so the server writes it from the payload of the success.
+            task_id, map_index = self.task_coordinates
+            dag_run = self.run_context.dag_run
+            key = (dag_run.dag_id, dag_run.run_id, task_id, EXTERNAL_CLEAR_TARGET_XCOM_KEY, map_index)
+            # The server serializes the payload once more as it writes it, so a reader gets the JSON text.
+            self.xcoms[key] = json.dumps(target)
         if succeeded and conf.getboolean("state_store", "clear_on_success", fallback=False):
             self.task_store.clear()
         return httpx2.Response(204)

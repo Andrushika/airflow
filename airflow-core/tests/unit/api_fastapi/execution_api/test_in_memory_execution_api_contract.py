@@ -44,6 +44,7 @@ from airflow.models.xcom import XCOM_RETURN_KEY, XComModelV2
 from airflow.providers.standard.operators.bash import BashOperator
 from airflow.providers.standard.operators.empty import EmptyOperator
 from airflow.providers.standard.operators.python import PythonOperator
+from airflow.providers.standard.sensors.external_task import ExternalTaskMarker
 from airflow.providers.standard.sensors.python import PythonSensor
 from airflow.providers.standard.triggers.temporal import TimeDeltaTrigger
 from airflow.sdk import (
@@ -654,6 +655,10 @@ def retry_named_slot():
     return load.expand(x=[5]), {"map_index": 0}
 
 
+def mark_external_task():
+    return ExternalTaskMarker(task_id="mark", external_dag_id="child", external_task_id="child_task"), {}
+
+
 DAG_KWARGS: dict[Callable, dict[str, Any]] = {
     cron_trigger_with_interval: {
         "schedule": CronTriggerTimetable("0 0 * * *", timezone="UTC", interval=timedelta(hours=6))
@@ -718,6 +723,7 @@ SCENARIOS = [
     short_circuit_transitive_skip,
     defer_structured_kwargs,
     retry_named_slot,
+    mark_external_task,
 ]
 
 

@@ -51,6 +51,7 @@ from airflow.sdk.api.datamodels._generated import (
 )
 from airflow.sdk.bases.xcom import XComCoordinate
 from airflow.sdk.definitions._internal.expandinput import DictOfListsExpandInput
+from airflow.sdk.definitions._internal.loop import get_enclosing_loop
 from airflow.sdk.definitions._internal.types import NOTSET, ArgNotSet
 from airflow.sdk.definitions.asset import AssetRef
 from airflow.sdk.definitions.mappedoperator import MappedOperator
@@ -247,6 +248,7 @@ def run_task(
         max_tries=max_tries,
         should_retry=try_number <= max_tries,
         mapped_tasks={task_id: _is_mapped(t) for task_id, t in dag.task_dict.items()},
+        task_coordinates=(operator.task_id, map_index),
         expanded_ti_count=_count_mapped_instances(operator, upstream or {}, mapped_upstream or {}),
     )
     _store_upstream_values(api, dag, dag_run.run_id, upstream or {}, mapped_upstream or {})
@@ -377,6 +379,8 @@ def _check_arguments(
     """Reject arguments that describe a run Airflow cannot make, which would give a wrong result."""
     if operator.get_closest_mapped_task_group() is not None:
         raise NotImplementedError("run_task does not support a task inside a mapped task group")
+    if get_enclosing_loop(operator) is not None:
+        raise NotImplementedError("run_task does not support a task inside a task loop")
     if any(isinstance(outlet, AssetRef) for outlet in operator.outlets):
         raise NotImplementedError("run_task does not support an asset reference in the outlets of a task")
     if try_number < 1:
