@@ -209,9 +209,14 @@ def run_task(
     ]
     if isinstance(logical_date, ArgNotSet):
         logical_date = None if events else now
+    # The server sends every date in UTC, so a test date in another zone must not change ds or ts.
+    logical_date = timezone.convert_to_utc(logical_date)
     run_after = logical_date or now
     run_type = DagRunType.ASSET_TRIGGERED if events else DagRunType.MANUAL
-    interval_start, interval_end = _get_data_interval(dag.timetable, logical_date, data_interval)
+    interval_start, interval_end = (
+        timezone.convert_to_utc(date)
+        for date in _get_data_interval(dag.timetable, logical_date, data_interval)
+    )
     dag_run = DagRun(
         dag_id=operator.dag_id,
         run_id=f"{run_type.value}__{run_after.isoformat()}",
@@ -231,7 +236,9 @@ def run_task(
     api = InMemoryExecutionAPI(dag_run, max_tries=max_tries, should_retry=try_number <= max_tries)
     _store_upstream_values(api, dag, dag_run.run_id, upstream or {}, mapped_upstream or {})
     api.variables.update(variables or {})
-    api.previous_success = PrevSuccessfulDagRunResponse(**(previous_success or {}))
+    api.previous_success = PrevSuccessfulDagRunResponse(
+        **{key: timezone.convert_to_utc(date) for key, date in (previous_success or {}).items()}
+    )
     for conn in connections:
         api.connections[conn.conn_id] = ConnectionResponse.model_validate(attrs.asdict(conn))
 

@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import re
 from typing import Any
+from urllib.parse import quote
 
 import httpx2
 
@@ -112,6 +113,9 @@ ROUTES: dict[str, str | None] = {
     "POST /jobs/{job_id}/requested-work/{kind}/claim": None,
     "POST /jobs/{job_id}/requested-work/{kind}/{work_id}/ack": None,
 }
+
+
+_DOT_SEGMENTS = {".": "%2E", "..": "%2E%2E"}
 
 
 def _compile_path(template: str) -> re.Pattern[str]:
@@ -244,6 +248,18 @@ class InMemoryExecutionAPI:
         key = self._get_xcom_key(match, request)
         if key in self.xcoms:
             return httpx2.Response(200, json={"key": match["key"], "value": self.xcoms[key]})
+        params = request.url.params
+        if (
+            "map_index" not in params
+            and not params.get("include_prior_dates")
+            and self._get_xcom_values(match)
+        ):
+            # The server redirects a read of every instance of a mapped task to its slice.
+            segment = quote(match["key"], safe="")
+            location = f"{_DOT_SEGMENTS.get(segment, segment)}/slice"
+            if request.url.query:
+                location = f"{location}?{request.url.query.decode()}"
+            return httpx2.Response(307, headers={"location": location})
         return httpx2.Response(404, json=_NOT_FOUND)
 
     def _count_xcoms(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
@@ -251,7 +267,10 @@ class InMemoryExecutionAPI:
         return httpx2.Response(200, headers={"Content-Range": f"map_indexes {count}"})
 
     def _set_xcom(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
-        self.xcoms[self._get_xcom_key(match, request)] = json.loads(request.content)
+        # The client sends no body for a None value, and the server stores it as None.
+        self.xcoms[self._get_xcom_key(match, request)] = (
+            json.loads(request.content) if request.content else None
+        )
         return httpx2.Response(201, json={"message": "ok"})
 
     def _delete_xcom(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:

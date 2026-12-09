@@ -19,7 +19,7 @@ from __future__ import annotations
 import os
 import signal
 import threading
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from unittest import mock
 
 import httpx2
@@ -723,3 +723,27 @@ def test_task_in_a_mapped_task_group_is_not_supported():
 
     with pytest.raises(NotImplementedError, match="mapped task group"):
         run_task(dag.get_task("group.inner"), map_index=0)
+
+
+def test_dates_in_another_zone_reach_the_task_in_utc():
+    with DAG("zones", schedule=None):
+
+        @task
+        def show(ds=None, ts=None, data_interval_end=None, prev_start_date_success=None):
+            return [ds, ts, data_interval_end.isoformat(), prev_start_date_success.isoformat()]
+
+        op = show()
+    taipei = timezone(timedelta(hours=8))
+
+    result = run_task(
+        op,
+        logical_date=datetime(2026, 1, 2, 1, 0, tzinfo=taipei),
+        previous_success={"start_date": datetime(2026, 1, 1, 1, 0, tzinfo=taipei)},
+    )
+
+    assert result.return_value == [
+        "2026-01-01",
+        "2026-01-01T17:00:00+00:00",
+        "2026-01-01T17:00:00+00:00",
+        "2025-12-31T17:00:00+00:00",
+    ]

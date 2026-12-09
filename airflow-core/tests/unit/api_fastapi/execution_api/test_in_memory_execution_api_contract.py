@@ -185,6 +185,27 @@ def pull_from_mapped_upstream():
     return op, {"mapped_upstream": {"extract": [1, 2, 3]}}
 
 
+def read_mapped_upstream_without_map_index():
+    @task
+    def extract(x):
+        return x
+
+    @task
+    def total(ti):
+        return XCom.get_one(key=XCOM_RETURN_KEY, dag_id=ti.dag_id, run_id=ti.run_id, task_id="extract")
+
+    extract.expand(x=[0, 0, 0]) >> (op := total())
+    return op, {"mapped_upstream": {"extract": [1, 2, 3]}}
+
+
+def push_none():
+    @task
+    def empty(ti):
+        ti.xcom_push(key="empty", value=None)
+
+    return empty(), {}
+
+
 def multiple_outputs():
     @task(multiple_outputs=True)
     def stats(ti):
@@ -389,6 +410,8 @@ SCENARIOS = [
     short_circuit,
     mapped_literal,
     pull_from_mapped_upstream,
+    read_mapped_upstream_without_map_index,
+    push_none,
     multiple_outputs,
     task_state_store,
     asset_outlet,
