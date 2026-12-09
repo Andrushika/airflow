@@ -27,18 +27,16 @@ import copy
 import json
 import math
 import os
-import signal
 import threading
-from collections.abc import Iterable, Iterator, Mapping, Sequence, Sized
+from collections.abc import Iterable, Iterator, Mapping, Sequence, Set, Sized
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import attrs
-import psutil
-import structlog
 from uuid6 import uuid7
 
 from airflow.sdk import timezone
+from airflow.sdk._shared.configuration.parser import CUSTOM_BACKEND_CONFIG_KEYS
 from airflow.sdk._shared.execution_api_rules import (
     XComWriteRejected,
     check_xcom_key_writable,
@@ -57,6 +55,7 @@ from airflow.sdk.api.datamodels._generated import (
     TaskInstanceState,
 )
 from airflow.sdk.bases.xcom import XComCoordinate
+from airflow.sdk.configuration import clear_secrets_backends_cache
 from airflow.sdk.definitions._internal.expandinput import DictOfListsExpandInput
 from airflow.sdk.definitions._internal.loop import get_enclosing_loop
 from airflow.sdk.definitions._internal.types import NOTSET, ArgNotSet
@@ -79,13 +78,7 @@ from airflow.sdk.definitions.xcom_arg import PlainXComArg, XComArg
 from airflow.sdk.exceptions import AirflowNotFoundException, AirflowRuntimeError, ErrorType
 from airflow.sdk.execution_time.cache import SecretCache
 from airflow.sdk.execution_time.comms import DeferTask, RescheduleTask, SucceedTask, XComResult
-from airflow.sdk.execution_time.secrets import EXECUTION_API_SECRETS_ONLY_ENV
-from airflow.sdk.execution_time.supervisor import (
-    InProcessSupervisorComms,
-    InProcessTestSupervisor,
-    run_task_in_process,
-    set_supervisor_comms,
-)
+from airflow.sdk.execution_time.supervisor import run_task_in_process
 from airflow.sdk.execution_time.xcom import XCom
 from airflow.sdk.serde import deserialize
 from airflow.sdk.testing._execution_api import InMemoryExecutionAPI
@@ -95,10 +88,13 @@ if TYPE_CHECKING:
 
 __all__ = ["TaskTestResult", "run_task"]
 
-_CONTEXT_VARIABLE_PREFIX = "AIRFLOW_CTX_"
 # The names airflow-core's EnvironmentVariablesBackend reads, followed by the upper-cased key.
 _VARIABLE_ENV_PREFIX = "AIRFLOW_VAR_"
 _CONNECTION_ENV_PREFIX = "AIRFLOW_CONN_"
+# The config options that name the custom secrets backend a worker puts first in its search path.
+_SECRETS_BACKEND_ENV_OPTIONS = tuple(
+    f"AIRFLOW__{section.upper()}__{key.upper()}" for section, key in CUSTOM_BACKEND_CONFIG_KEYS.values()
+)
 # A manual run of a Dag with one of these has a data interval that starts and ends at its logical date.
 _EXACT_INTERVAL_TIMETABLES = (NullTimetable, OnceTimetable, ContinuousTimetable, AssetTriggeredTimetable)
 _PREVIOUS_SUCCESS_KEYS = frozenset(PrevSuccessfulDagRunResponse.model_fields)
@@ -179,9 +175,10 @@ def run_task(
     results as it does in a Dag run, but no metadata database, scheduler or API server is
     involved. A request the in-memory API does not support raises ``NotImplementedError``.
 
-    Variables and Connections come from the arguments only. Environment variables and a configured
-    secrets backend are not read, also by a custom XCom backend as it stores the upstream values and
-    loads the results.
+    Variables and Connections come from the arguments only: during the call the ``AIRFLOW_VAR_*`` and
+    ``AIRFLOW_CONN_*`` environment variables are removed and a configured secrets backend is turned
+    off, also for a process the task starts. A custom XCom backend that reads a Variable or Connection
+    as ``run_task`` stores the upstream values or loads the results, outside the task, finds none.
 
     Call it from the main thread: the task runner installs a signal handler.
 
@@ -329,18 +326,11 @@ def run_task(
     )
     own = (operator.dag_id, dag_run.run_id, operator.task_id)
     try:
-        # A custom XCom backend can read Variables and Connections, also as it stores the upstream
-        # values and loads the results, so those steps see only the test's values too.
-        with (
-            _restore_process_state(),
-            _read_secrets_from_execution_api_only(),
-            _answer_requests_outside_the_task(api, ti),
-        ):
+        with _restore_secrets_masker(), _isolate_secrets() as removed_environment_variables:
             _store_upstream_values(
                 api, dag, dag_run.run_id, upstream or {}, mapped_upstream or {}, upstream_xcoms or {}
             )
-            with _restore_params(operator, dag):
-                outcome = run_task_in_process(ti=ti, task=operator, client=api.build_client())
+            outcome = run_task_in_process(ti=ti, task=operator, client=api.build_client())
             xcoms = {
                 key: XCom._load(XComResult(key=key, value=value))
                 for (*coordinate, key, index), value in api.xcoms.items()
@@ -353,7 +343,7 @@ def run_task(
     api.raise_if_unhandled()
 
     if outcome.error is not None:
-        _explain_ignored_environment_variable(outcome.error, api)
+        _explain_ignored_environment_variables(outcome.error, api, removed_environment_variables)
     result = TaskTestResult(
         state=TaskInstanceState(outcome.state),
         task_id=operator.task_id,
@@ -611,100 +601,74 @@ def _get_recorded_outlet_events(msg: SucceedTask) -> list[dict[str, Any]]:
     return recorded
 
 
-def _explain_ignored_environment_variable(error: BaseException, api: InMemoryExecutionAPI) -> None:
-    """Note the environment variable for a missing Variable or Connection, which ``run_task`` ignores."""
+def _explain_ignored_environment_variables(
+    error: BaseException, api: InMemoryExecutionAPI, removed: Set[str]
+) -> None:
+    """Note the removed environment variables that held a Variable or Connection the task did not find."""
     if isinstance(error, AirflowRuntimeError) and error.error.error == ErrorType.VARIABLE_NOT_FOUND:
-        missing = [
-            (f"{_VARIABLE_ENV_PREFIX}{key.upper()}", "Variables only from its variables argument")
-            for key in api.not_found_variables
-            if error.error.detail == {"message": f"Variable {key} not found"}
-        ]
+        prefix, keys, source = (
+            _VARIABLE_ENV_PREFIX,
+            api.not_found_variables,
+            "Variables only from its variables",
+        )
     elif isinstance(error, AirflowNotFoundException):
-        missing = [
-            (f"{_CONNECTION_ENV_PREFIX}{conn_id.upper()}", "Connections only from its connections argument")
-            for conn_id in api.not_found_connections
-            if str(error) == f"The conn_id `{conn_id}` isn't defined"
-        ]
+        prefix, keys, source = (
+            _CONNECTION_ENV_PREFIX,
+            api.not_found_connections,
+            "Connections only from its connections",
+        )
     else:
         return
-    for name, source in missing:
-        if name in os.environ:
-            error.add_note(f"run_task reads {source}, so it ignored the environment variable {name}.")
-            return
+    if names := sorted({f"{prefix}{key.upper()}" for key in keys} & removed):
+        noun = "environment variable" if len(names) == 1 else "environment variables"
+        error.add_note(f"run_task reads {source} argument, so it ignored the {noun} {', '.join(names)}.")
 
 
 @contextlib.contextmanager
-def _answer_requests_outside_the_task(api: InMemoryExecutionAPI, ti: TaskInstance) -> Iterator[None]:
-    """Answer the requests made before and after the task runs, such as an XCom backend's, from ``api``."""
-    supervisor = InProcessTestSupervisor(
-        id=ti.id,
-        pid=os.getpid(),
-        process=psutil.Process(),
-        process_log=structlog.get_logger(logger_name="task").bind(),
-        client=api.build_client(),
-    )
-    supervisor.comms = InProcessSupervisorComms(supervisor=supervisor)
-    try:
-        with set_supervisor_comms(supervisor.comms):
-            yield
-    finally:
-        supervisor.selector.close()
-
-
-@contextlib.contextmanager
-def _restore_process_state() -> Iterator[None]:
-    """
-    Put back what the task runner changes for the whole process.
-
-    That is the SIGTERM handler, the context environment variables, and the values the secrets masker
-    redacts: a value the test gave must not be redacted in a later test.
-    """
-    handler = signal.getsignal(signal.SIGTERM)
-    saved = {key: value for key, value in os.environ.items() if key.startswith(_CONTEXT_VARIABLE_PREFIX)}
+def _restore_secrets_masker() -> Iterator[None]:
+    """Put back what the secrets masker redacts, so a value one test gave is not redacted in the next."""
     masker = _secrets_masker()
     patterns, replacer = set(masker.patterns), masker.replacer
     has_warned_short_secret = SecretsMasker._has_warned_short_secret
     try:
         yield
     finally:
-        signal.signal(signal.SIGTERM, signal.SIG_DFL if handler is None else handler)
-        for key in [key for key in os.environ if key.startswith(_CONTEXT_VARIABLE_PREFIX)]:
-            del os.environ[key]
-        os.environ.update(saved)
         masker.patterns, masker.replacer = patterns, replacer
         SecretsMasker._has_warned_short_secret = has_warned_short_secret
 
 
 @contextlib.contextmanager
-def _restore_params(operator: BaseOperator | MappedOperator, dag: DAG) -> Iterator[None]:
+def _isolate_secrets() -> Iterator[Set[str]]:
     """
-    Run on copies of the params, so a value from ``conf`` does not stay for the next call.
+    Leave the Execution API, which holds the test's values, as the only source of secrets.
 
-    Applying ``conf`` sets the value of each Param object. A worker parses the Dag again for each run,
-    so a real run never sees the value of an earlier run.
+    Removes the ``AIRFLOW_VAR_*`` and ``AIRFLOW_CONN_*`` environment variables and empties the options
+    that name a custom secrets backend, so a process the task starts inherits the same. Yields the
+    names of the removed environment variables.
     """
-    task_params, dag_params = operator.params, dag.params
-    operator.params, dag.params = copy.deepcopy(task_params), copy.deepcopy(dag_params)
-    try:
-        yield
-    finally:
-        operator.params, dag.params = task_params, dag_params
-
-
-@contextlib.contextmanager
-def _read_secrets_from_execution_api_only() -> Iterator[None]:
-    """Keep environment variables, a configured secrets backend and cached secrets out of the call."""
-    previous = os.environ.get(EXECUTION_API_SECRETS_ONLY_ENV)
+    removed = {
+        key: value
+        for key, value in os.environ.items()
+        if key.startswith((_VARIABLE_ENV_PREFIX, _CONNECTION_ENV_PREFIX))
+    }
+    options = {name: os.environ.get(name) for name in _SECRETS_BACKEND_ENV_OPTIONS}
+    for key in removed:
+        del os.environ[key]
+    os.environ.update(dict.fromkeys(options, ""))
+    # SecretCache has no public way to set its entries aside and put them back.
     cached, SecretCache._cache = SecretCache._cache, None
-    os.environ[EXECUTION_API_SECRETS_ONLY_ENV] = "1"
+    clear_secrets_backends_cache()
     try:
-        yield
+        yield removed.keys()
     finally:
+        clear_secrets_backends_cache()
         SecretCache._cache = cached
-        if previous is None:
-            del os.environ[EXECUTION_API_SECRETS_ONLY_ENV]
-        else:
-            os.environ[EXECUTION_API_SECRETS_ONLY_ENV] = previous
+        for name, value in options.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        os.environ.update(removed)
 
 
 def _store_upstream_values(

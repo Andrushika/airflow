@@ -277,15 +277,6 @@ class TestContextDetection:
         assert "ExecutionAPISecretsBackend" in backend_classes
         assert "MetastoreBackend" not in backend_classes
 
-    def test_execution_api_only_switch_beats_every_context(self, monkeypatch):
-        """Switch set → the Execution API backend alone, even in a server context."""
-        from airflow.sdk.execution_time.supervisor import ensure_secrets_backend_loaded
-
-        monkeypatch.setenv("_AIRFLOW_EXECUTION_API_SECRETS_ONLY", "1")
-        monkeypatch.setenv("_AIRFLOW_PROCESS_CONTEXT", "server")
-
-        assert [type(b).__name__ for b in ensure_secrets_backend_loaded()] == ["ExecutionAPISecretsBackend"]
-
     def test_server_context_with_env_var(self, monkeypatch):
         """Server context: env var set → uses server chain."""
         import sys

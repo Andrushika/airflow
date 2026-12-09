@@ -23,8 +23,8 @@ from unittest import mock
 import pytest
 from jsonschema import FormatChecker
 
-from airflow.sdk import DAG
-from airflow.sdk.definitions.param import Param, ParamsDict
+from airflow.sdk import DAG, BaseOperator
+from airflow.sdk.definitions.param import Param, ParamsDict, process_params
 from airflow.sdk.exceptions import ParamValidationError, RemovedInAirflow4Warning
 from airflow.serialization.definitions.param import SerializedParam
 from airflow.serialization.serialized_objects import BaseSerialization
@@ -426,3 +426,14 @@ class TestDagParam:
         context = {"params": dag.params}
 
         assert first.resolve(context) == second.resolve(context) == "second"
+
+
+def test_process_params_leaves_the_params_of_the_dag_and_task_unchanged():
+    with DAG("conf_params", schedule=None, params={"from_dag": 1}) as dag:
+        task = BaseOperator(task_id="task", params={"from_task": 2})
+
+    resolved = process_params(dag, task, {"from_dag": 10, "from_task": 20}, suppress_exception=False)
+
+    assert resolved == {"from_dag": 10, "from_task": 20}
+    assert dag.params.dump() == {"from_dag": 1}
+    assert task.params.dump() == {"from_dag": 1, "from_task": 2}

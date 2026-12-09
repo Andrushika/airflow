@@ -2603,6 +2603,28 @@ class TaskRunResult:
     error: BaseException | None
 
 
+@contextlib.contextmanager
+def _restore_task_runner_process_state() -> Generator[None, None, None]:
+    """
+    Put back the SIGTERM handler and ``AIRFLOW_CTX_*`` variables the task runner sets for its process.
+
+    A task runner process exits after one task; a task run in process must not leave them to the caller.
+    """
+    from airflow.sdk.execution_time.context import ENV_VAR_FORMAT_PREFIX
+
+    handler = signal.getsignal(signal.SIGTERM)
+    context_vars = {key: value for key, value in os.environ.items() if key.startswith(ENV_VAR_FORMAT_PREFIX)}
+    try:
+        yield
+    finally:
+        # Only the main thread may set a handler, and the task runner sets one only there.
+        if signal.getsignal(signal.SIGTERM) is not handler:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL if handler is None else handler)
+        for key in [key for key in os.environ if key.startswith(ENV_VAR_FORMAT_PREFIX)]:
+            del os.environ[key]
+        os.environ.update(context_vars)
+
+
 @attrs.define(kw_only=True)
 class InProcessTestSupervisor(ActivitySubprocess):
     """A supervisor that runs tasks in-process for easier testing."""
@@ -2705,7 +2727,7 @@ class InProcessTestSupervisor(ActivitySubprocess):
 
         check_xcom_backend_supports_loops(task.dag)
         supervisor.comms = InProcessSupervisorComms(supervisor=supervisor)
-        with set_supervisor_comms(supervisor.comms):
+        with _restore_task_runner_process_state(), set_supervisor_comms(supervisor.comms):
             supervisor.ti = what  # type: ignore[assignment]
 
             # We avoid calling `task_runner.startup()` because we are already inside a
@@ -3048,8 +3070,6 @@ def ensure_secrets_backend_loaded() -> list[BaseSecretsBackend]:
     Initialize secrets backend with auto-detected context.
 
     Detection strategy:
-    0. _AIRFLOW_EXECUTION_API_SECRETS_ONLY=1 → ExecutionAPISecretsBackend alone, for a task that
-       ``airflow.sdk.testing.run_task`` runs and for a subprocess that task starts
     1. SUPERVISOR_COMMS exists and is set → client chain (ExecutionAPISecretsBackend)
     2. _AIRFLOW_PROCESS_CONTEXT=server env var → server chain (MetastoreBackend)
     3. Neither → fallback chain (only env vars + external backends, no MetastoreBackend)
@@ -3064,14 +3084,7 @@ def ensure_secrets_backend_loaded() -> list[BaseSecretsBackend]:
     import os
 
     from airflow.sdk.configuration import ensure_secrets_loaded
-    from airflow.sdk.execution_time.secrets import (
-        DEFAULT_SECRETS_SEARCH_PATH_WORKERS,
-        EXECUTION_API_SECRETS_ONLY_ENV,
-        ExecutionAPISecretsBackend,
-    )
-
-    if os.environ.get(EXECUTION_API_SECRETS_ONLY_ENV) == "1":
-        return [ExecutionAPISecretsBackend()]
+    from airflow.sdk.execution_time.secrets import DEFAULT_SECRETS_SEARCH_PATH_WORKERS
 
     # 1. Check for client context (SUPERVISOR_COMMS)
     if _supervisor_comms() is not None:

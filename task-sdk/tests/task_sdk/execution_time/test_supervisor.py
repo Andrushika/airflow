@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import json
 import logging
@@ -5193,6 +5194,44 @@ class TestInProcessTestSupervisor:
             retry_reason=None,
         )
         client.task_instances.finish.assert_not_called()
+
+    @pytest.mark.parametrize("finalization_error", [None, RuntimeError])
+    def test_start_puts_back_what_the_task_runner_sets_for_the_process(
+        self, make_ti_context, mocker, monkeypatch, finalization_error
+    ):
+        client = mocker.MagicMock(spec=sdk_client.Client)
+        client.task_instances = mocker.create_autospec(sdk_client.TaskInstanceOperations, instance=True)
+        client.task_instances.start.return_value = make_ti_context()
+        monkeypatch.setenv("AIRFLOW_CTX_DAG_ID", "set-before-the-run")
+        monkeypatch.delenv("AIRFLOW_CTX_TASK_ID", raising=False)
+        with DAG(dag_id="test_dag"):
+            task = BaseOperator(task_id="noop")
+        ti = TaskInstance(
+            id=uuid7(),
+            dag_version_id=uuid7(),
+            dag_id="test_dag",
+            task_id=task.task_id,
+            run_id="test_run",
+            try_number=1,
+            queue="default",
+        )
+        if finalization_error:
+            mocker.patch.object(task_runner, "finalize", autospec=True, side_effect=finalization_error)
+
+        def handler(signum, frame):
+            return None
+
+        previous = signal.signal(signal.SIGTERM, handler)
+        try:
+            with pytest.raises(RuntimeError) if finalization_error else contextlib.nullcontext():
+                InProcessTestSupervisor.start(
+                    what=ti, task=task, client=client, logger=mocker.MagicMock(spec=FilteringBoundLogger)
+                )
+            assert signal.getsignal(signal.SIGTERM) is handler
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+        assert os.environ["AIRFLOW_CTX_DAG_ID"] == "set-before-the-run"
+        assert "AIRFLOW_CTX_TASK_ID" not in os.environ
 
     def test_inprocess_supervisor_comms_roundtrip(self):
         """

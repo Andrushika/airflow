@@ -21,15 +21,7 @@ from __future__ import annotations
 
 from airflow.sdk.execution_time.secrets.execution_api import ExecutionAPISecretsBackend
 
-__all__ = [
-    "DEFAULT_SECRETS_SEARCH_PATH_WORKERS",
-    "EXECUTION_API_SECRETS_ONLY_ENV",
-    "ExecutionAPISecretsBackend",
-]
-
-# When this is "1", a task reads Variables and Connections from the Execution API alone. A subprocess
-# the task starts inherits it, so it follows the same rule.
-EXECUTION_API_SECRETS_ONLY_ENV = "_AIRFLOW_EXECUTION_API_SECRETS_ONLY"
+__all__ = ["ExecutionAPISecretsBackend", "DEFAULT_SECRETS_SEARCH_PATH_WORKERS"]
 
 # Server-side default secrets search path (for comparison/detection only)
 # This matches what airflow-core uses but is defined here to avoid importing from core

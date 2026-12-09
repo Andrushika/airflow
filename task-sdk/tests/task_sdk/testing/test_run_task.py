@@ -16,6 +16,7 @@
 # under the License.
 from __future__ import annotations
 
+import json
 import os
 import signal
 import threading
@@ -61,12 +62,18 @@ from airflow.sdk.definitions.timetables.trigger import (
     CronTriggerTimetable,
     DeltaTriggerTimetable,
 )
-from airflow.sdk.exceptions import AirflowNotFoundException, AirflowRuntimeError, ParamValidationError
+from airflow.sdk.exceptions import (
+    AirflowNotFoundException,
+    AirflowRuntimeError,
+    ErrorType,
+    ParamValidationError,
+)
 from airflow.sdk.execution_time.cache import SecretCache
-from airflow.sdk.execution_time.secrets import EXECUTION_API_SECRETS_ONLY_ENV
 from airflow.sdk.log import mask_secret
 from airflow.sdk.testing import run_task
 from airflow.sdk.testing._execution_api import InMemoryExecutionAPI
+
+from tests_common.test_utils.config import conf_vars
 
 LOGICAL_DATE = datetime(2026, 3, 5, tzinfo=UTC)
 
@@ -311,26 +318,72 @@ def test_variables_and_connections_come_from_the_arguments_only():
     assert not_given.state == TaskInstanceState.FAILED
 
 
+@pytest.mark.parametrize(
+    ("section", "backend_key", "kwargs_key"),
+    [
+        pytest.param("secrets", "backend", "backend_kwargs", id="secrets-backend"),
+        pytest.param("workers", "secrets_backend", "secrets_backend_kwargs", id="workers-secrets-backend"),
+    ],
+)
+def test_configured_secrets_backend_is_not_read(section, backend_key, kwargs_key, tmp_path):
+    variables_file = tmp_path / "variables.json"
+    variables_file.write_text(json.dumps({"region": "from-backend"}))
+    with DAG("secrets_backend", schedule=None):
+
+        @task
+        def read():
+            return Variable.get("region")
+
+        op = read()
+
+    with conf_vars(
+        {
+            (section, backend_key): "airflow.secrets.local_filesystem.LocalFilesystemBackend",
+            (section, kwargs_key): json.dumps({"variables_file_path": str(variables_file)}),
+        }
+    ):
+        given = run_task(op, variables={"region": "from-test"})
+        not_given = run_task(op)
+
+    assert given.return_value == "from-test"
+    assert not_given.state == TaskInstanceState.FAILED
+
+
 class RegionCheckingXCom(BaseXCom):
     checked: ClassVar[str] = ""
+    seen: ClassVar[list] = []
+
+    @classmethod
+    def read_region(cls):
+        try:
+            cls.seen.append(Variable.get("backend_region"))
+        except AirflowRuntimeError as e:
+            cls.seen.append(e.error.error)
 
     @classmethod
     def store_value(cls, coordinate, key, value):
         if cls.checked == "store_value":
-            assert Variable.get("backend_region") == "from-test"
+            cls.read_region()
         return super().store_value(coordinate, key, value)
 
     @classmethod
     def load_value(cls, stored):
         if cls.checked == "load_value":
-            assert Variable.get("backend_region") == "from-test"
+            cls.read_region()
         return super().load_value(stored)
 
 
-@pytest.mark.parametrize("checked", ["store_value", "load_value"], ids=["upstream-store", "result-load"])
+@pytest.mark.parametrize(
+    ("checked", "seen"),
+    [
+        pytest.param("store_value", [ErrorType.VARIABLE_NOT_FOUND, "from-test"], id="upstream-store"),
+        pytest.param("load_value", ["from-test", ErrorType.VARIABLE_NOT_FOUND], id="result-load"),
+    ],
+)
 @mock.patch.dict(os.environ, {"AIRFLOW_VAR_BACKEND_REGION": "from-host"})
-def test_xcom_backend_reads_the_variables_of_the_test(checked, monkeypatch):
+def test_xcom_backend_reads_the_variables_of_the_test_only_in_the_task(checked, seen, monkeypatch):
     monkeypatch.setattr(RegionCheckingXCom, "checked", checked)
+    monkeypatch.setattr(RegionCheckingXCom, "seen", [])
     for target in (
         "airflow.sdk.testing.XCom",
         "airflow.sdk.execution_time.task_runner.XCom",
@@ -352,6 +405,7 @@ def test_xcom_backend_reads_the_variables_of_the_test(checked, monkeypatch):
     result = run_task(op, upstream={"extract": 10}, variables={"backend_region": "from-test"})
 
     assert result.return_value == 20
+    assert RegionCheckingXCom.seen == seen
 
 
 @pytest.mark.enable_redact
@@ -458,7 +512,6 @@ def test_call_leaves_no_process_state():
     } == context_variables
     assert signal.getsignal(signal.SIGTERM) is handler
     assert threading.active_count() == threads
-    assert EXECUTION_API_SECRETS_ONLY_ENV not in os.environ
 
 
 def test_call_outside_the_main_thread_is_rejected():
