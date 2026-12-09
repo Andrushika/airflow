@@ -30,6 +30,7 @@ import pytest
 import time_machine
 from fastapi.routing import APIRoute, iter_route_contexts
 from sqlalchemy import delete, select
+from uuid6 import uuid7
 
 from airflow.api_fastapi.execution_api.routes import execution_api_router
 from airflow.configuration import conf as core_conf
@@ -193,7 +194,7 @@ def pull_from_mapped_upstream():
         return sum(ti.xcom_pull(task_ids="extract"))
 
     extract.expand(x=[0, 0, 0]) >> (op := total())
-    return op, {"mapped_upstream": {"extract": [1, 2, 3]}}
+    return op, {"upstream": {"extract": [1, 2, 3]}}
 
 
 def read_mapped_upstream_without_map_index():
@@ -206,7 +207,7 @@ def read_mapped_upstream_without_map_index():
         return XCom.get_one(key=XCOM_RETURN_KEY, dag_id=ti.dag_id, run_id=ti.run_id, task_id="extract")
 
     extract.expand(x=[0, 0, 0]) >> (op := total())
-    return op, {"mapped_upstream": {"extract": [1, 2, 3]}}
+    return op, {"upstream": {"extract": [1, 2, 3]}}
 
 
 def push_none():
@@ -249,7 +250,7 @@ def sequence_access():
     def read(values):
         return [list(values[1:]), list(values[:1]), list(values[::-1]), values[2], len(values)]
 
-    return read(extract.expand(x=[0, 0, 0])), {"mapped_upstream": {"extract": [1, 2, 3]}}
+    return read(extract.expand(x=[0, 0, 0])), {"upstream": {"extract": [1, 2, 3]}}
 
 
 def sequence_item_out_of_range():
@@ -261,7 +262,7 @@ def sequence_item_out_of_range():
     def read(values):
         return values[5]
 
-    return read(extract.expand(x=[0, 0, 0])), {"mapped_upstream": {"extract": [1, 2, 3]}}
+    return read(extract.expand(x=[0, 0, 0])), {"upstream": {"extract": [1, 2, 3]}}
 
 
 def xcom_key_that_looks_like_the_item_route():
@@ -784,7 +785,19 @@ SCENARIOS = [
 ]
 
 
-def run_in_memory(build) -> dict[str, Any]:
+def get_run_values(dag_run) -> dict[str, Any]:
+    """Return the dates, type and partition key of a real run, as ``run_task`` takes them."""
+    start, end = dag_run.data_interval_start, dag_run.data_interval_end
+    return {
+        "logical_date": dag_run.logical_date,
+        "data_interval": None if start is None else (start, end),
+        "run_after": dag_run.run_after,
+        "run_type": DagRunType(dag_run.run_type).value,
+        "partition_key": dag_run.partition_key,
+    }
+
+
+def run_in_memory(build, run_values: dict[str, Any] | None = None) -> dict[str, Any]:
     with DAG("contract", params={"limit": 10}, **DAG_KWARGS.get(build, {"schedule": None})):
         op, kwargs = build()
     connections = [
@@ -792,7 +805,9 @@ def run_in_memory(build) -> dict[str, Any]:
         for conn_id, host in kwargs.pop("connections", {}).items()
     ]
     with time_machine.travel(NOW, tick=False):
-        result = run_task(op, connections=connections, **{"logical_date": LOGICAL_DATE, **kwargs})
+        result = run_task(
+            op, connections=connections, **{"logical_date": LOGICAL_DATE, **kwargs, **(run_values or {})}
+        )
     return {
         "state": result.state.value,
         "xcoms": result.xcoms,
@@ -805,18 +820,14 @@ def run_in_memory(build) -> dict[str, Any]:
         "next": (result.next_method, result.next_kwargs),
         "reschedule_date": result.reschedule_date,
         "outlet_events": sorted(
-            (
-                event["dest_asset_key"]["name"],
-                event["dest_asset_key"]["uri"],
-                json.dumps(event["extra"], sort_keys=True),
-                tuple(event.get("source_alias_names", ())),
-            )
+            (event.name, event.uri, json.dumps(event.extra, sort_keys=True), event.source_alias_names)
             for event in result.outlet_events
         ),
     }
 
 
-def run_against_server(build, dag_maker, session) -> dict[str, Any]:
+def create_server_run(build, dag_maker, session):
+    """Create the real run of the scenario with its upstream values stored, and queue the task instance."""
     dag_kwargs = DAG_KWARGS.get(build, {"schedule": None})
     with dag_maker("contract", params={"limit": 10}, serialized=True, **dag_kwargs):
         op, kwargs = build()
@@ -855,10 +866,11 @@ def run_against_server(build, dag_maker, session) -> dict[str, Any]:
         session.add(XComModelV2(key=XCOM_RETURN_KEY, value=serialize(value), task_instance_id=ti_id))
 
     for task_id, value in kwargs.get("upstream", {}).items():
-        store_return_value(task_id, -1, value)
-    for task_id, values in kwargs.get("mapped_upstream", {}).items():
-        for index, value in enumerate(values):
-            store_return_value(task_id, index, value)
+        if dag_maker.dag.task_dict[task_id].is_mapped:
+            for index, item in enumerate(value):
+                store_return_value(task_id, index, item)
+        else:
+            store_return_value(task_id, -1, value)
     for (task_id, key), value in kwargs.get("upstream_xcoms", {}).items():
         session.add(XComModelV2(key=key, value=serialize(value), task_instance_id=tis[task_id, -1].id))
     for key, value in kwargs.get("variables", {}).items():
@@ -869,6 +881,10 @@ def run_against_server(build, dag_maker, session) -> dict[str, Any]:
     ti.state = TaskInstanceState.QUEUED
     ti.try_number = 1
     session.commit()
+    return operator, dag_run, ti
+
+
+def run_on_server(operator, dag_run, ti, session) -> dict[str, Any]:
     # A retry gives the task instance a new id, and the rows of this try keep the old one.
     ti_id = ti.id
     workload_ti = TIModel.model_validate(ExecuteTask.make(ti).ti.model_dump())
@@ -934,9 +950,11 @@ def _clean_db(session):
 
 @pytest.mark.parametrize("build", SCENARIOS, ids=lambda build: build.__name__)
 def test_in_memory_matches_server(build, dag_maker, session):
-    in_memory = run_in_memory(build)
+    operator, dag_run, ti = create_server_run(build, dag_maker, session)
+    # run_task does not compute the dates of a run from the schedule, so it gets those of the real run.
+    in_memory = run_in_memory(build, get_run_values(dag_run) if build in DAG_KWARGS else None)
 
-    server = run_against_server(build, dag_maker, session)
+    server = run_on_server(operator, dag_run, ti, session)
 
     assert in_memory == server
 
@@ -944,6 +962,7 @@ def test_in_memory_matches_server(build, dag_maker, session):
 EXPECTED_ANSWERED = {
     "PATCH /task-instances/{task_instance_id}/run",
     "PATCH /task-instances/{task_instance_id}/state",
+    "PUT /task-instances/{task_instance_id}/heartbeat",
     "PUT /task-instances/{task_instance_id}/rtif",
     "PATCH /task-instances/{task_instance_id}/rendered-map-index",
     "PATCH /task-instances/{task_instance_id}/skip-downstream",
@@ -966,9 +985,8 @@ EXPECTED_ANSWERED = {
     "DELETE /store/ti/{task_instance_id}",
 }
 
-# Every other real route. An in-process run has no supervisor loop, so nothing sends a heartbeat.
+# Every other real route.
 REFUSED = {
-    "PUT /task-instances/{task_instance_id}/heartbeat",
     "PATCH /task-instances/{task_instance_id}/dag-run-note",
     "GET /task-instances/breadcrumbs",
     "GET /task-instances/count",
@@ -1025,15 +1043,21 @@ class RecordedAPI(InMemoryExecutionAPI):
         self.created.append(self)
 
 
+# Only a supervisor loop sends a heartbeat, and an in-process run has none.
+NOT_REACHED_IN_PROCESS = {"PUT /task-instances/{task_instance_id}/heartbeat"}
+
+
 @mock.patch("airflow.sdk.testing.InMemoryExecutionAPI", new=RecordedAPI)
 def test_every_answered_route_has_a_scenario():
     RecordedAPI.created.clear()
 
+    # A scenario with a schedule needs the dates of a real run, and reaches no route the others miss.
     for build in SCENARIOS:
-        run_in_memory(build)
+        if build not in DAG_KWARGS:
+            run_in_memory(build)
 
     answered = set().union(*(api.answered_routes for api in RecordedAPI.created))
-    assert answered == ROUTES.keys()
+    assert answered == ROUTES.keys() - NOT_REACHED_IN_PROCESS
 
 
 def get_real_routes() -> set[str]:
@@ -1051,9 +1075,7 @@ def test_every_real_route_is_classified():
     assert ROUTES.keys() == EXPECTED_ANSWERED
 
 
-@pytest.mark.parametrize("route", [*sorted(REFUSED), "GET /unknown/{id}"])
-def test_refused_route_names_itself(route):
-    method, template = route.split(" ", 1)
+def build_api() -> InMemoryExecutionAPI:
     dag_run = DagRun(
         dag_id="contract_refused",
         run_id="manual__refused",
@@ -1069,7 +1091,22 @@ def test_refused_route_names_itself(route):
         consumed_asset_events=[],
         partition_key=None,
     )
-    api = InMemoryExecutionAPI(dag_run, max_tries=0, should_retry=False, mapped_tasks={})
+    return InMemoryExecutionAPI(dag_run, max_tries=0, should_retry=False, mapped_tasks={})
+
+
+def test_heartbeat_is_answered():
+    api = build_api()
+
+    api.build_client().task_instances.heartbeat(uuid7(), pid=1)
+
+    assert api.answered_routes == NOT_REACHED_IN_PROCESS
+    assert api.unhandled == []
+
+
+@pytest.mark.parametrize("route", [*sorted(REFUSED), "GET /unknown/{id}"])
+def test_refused_route_names_itself(route):
+    method, template = route.split(" ", 1)
+    api = build_api()
     path = re.sub(r"\{[^}]+\}", "x", template)
 
     response = api(httpx2.Request(method, f"http://in-memory.invalid.{path}"))

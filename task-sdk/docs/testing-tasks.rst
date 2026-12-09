@@ -56,8 +56,9 @@ with ``upstream``.
 What the test gives
 -------------------
 
-* ``upstream`` and ``mapped_upstream``: the return values of upstream tasks. For an upstream task
-  with ``multiple_outputs``, give its dict, and each key is stored too.
+* ``upstream``: the return values of upstream tasks, by task id. For a mapped upstream task, give
+  a list with one return value per map index. For an upstream task with ``multiple_outputs``, give
+  its dict, and each key is stored too.
 * ``upstream_xcoms``: XComs an upstream task pushed under another key than ``return_value``, as
   ``{(task_id, key): value}``. For example, ``{("extract", "row_count"): 3}`` answers
   ``ti.xcom_pull(task_ids="extract", key="row_count")``. The upstream task must not be mapped.
@@ -66,27 +67,32 @@ What the test gives
   cache are not read, so the machine that runs the test cannot change its result. A subprocess
   the task starts follows the same rule when it inherits the environment, which is the default
   for the virtualenv operators. Variable values are text, as ``Variable.set`` stores them.
-* ``conf``, ``logical_date``, ``data_interval``, ``map_index`` and ``try_number``: the run and the
-  task instance. To test a retry, call ``run_task`` again with the next ``try_number``. Each call
-  starts from nothing: the task state store and the XComs of an earlier try are not carried over.
+* ``conf``, ``map_index`` and ``try_number``: the run and the task instance. To test a retry, call
+  ``run_task`` again with the next ``try_number``. Each call starts from nothing: the task state
+  store and the XComs of an earlier try are not carried over.
+* ``logical_date``, ``data_interval`` and ``run_after``: the dates of the run. ``run_task`` does
+  not compute them from the Dag's schedule. For a Dag with no schedule, the data interval starts
+  and ends at the logical date. For a Dag with a schedule, give the data interval too, or
+  ``run_task`` raises ``ValueError``. ``run_after`` is now if not given.
 * ``previous_success``: the latest earlier run of the Dag that succeeded, for templates such as
   ``prev_data_interval_end_success``.
 * ``triggering_asset_events``: the asset events that triggered the run.
 * ``run_type``: ``manual``, ``scheduled``, ``backfill`` or ``asset_triggered``. If not given, the
-  run is ``asset_triggered`` when ``triggering_asset_events`` is given, else ``manual``. A manual
-  run runs now. A scheduled or backfill run needs a logical date: its data interval starts there,
-  and it runs at the end of the interval, as the scheduler creates it. A task that checks the run
-  type, such as ``LatestOnlyOperator``, behaves as in that run. ``run_task`` raises ``ValueError``
-  for a run Airflow never creates, such as an asset-triggered run with no events.
-* ``partition_key``: the partition key of the run, for a Dag with a partitioned timetable. The
-  run's ``partition_date`` is not set, because only airflow-core decodes it from the key.
+  run is ``asset_triggered`` when ``triggering_asset_events`` is given, else ``manual``. A task
+  that checks the run type, such as ``LatestOnlyOperator``, sees the type given. For a scheduled
+  run, give the dates the scheduler gives it. An asset-triggered run needs
+  ``triggering_asset_events``.
+* ``partition_key``: the partition key of the run, passed to the task as given. airflow-core
+  checks it when it creates a real run; ``run_task`` does not. The run's ``partition_date`` is not
+  set, because only airflow-core decodes it from the key.
 
 What the test can assert
 ------------------------
 
 The returned ``TaskTestResult`` holds the state of this try, the return value, every XCom the task
 pushed, the exception object the task raised, the rendered template fields, the downstream tasks
-a branch asked to skip, the asset events the run records, and the Variables after the run. For a
+a branch asked to skip, the asset events the run records as ``AssetEventRecord`` objects, and the
+Variables after the run. For a
 deferred task it holds the trigger and the method that resumes the task. For a
 sensor in reschedule mode it holds the time of the next poke.
 
@@ -113,13 +119,13 @@ memory. A request it does not support raises ``NotImplementedError`` that names 
 It never gets a made-up answer. Examples are a task that triggers another Dag, a task that waits
 for human input, and a task that reads the state of another Dag run.
 
-Four more cases are not supported:
+Three more cases are not supported, and ``run_task`` raises ``NotImplementedError`` for each:
 
-* A task inside a mapped task group. ``run_task`` raises ``NotImplementedError`` for it.
-* A scheduled or backfill run of a Dag with a partitioned timetable. Such a run has no logical
-  date, and only airflow-core knows when it runs. ``run_task`` raises ``NotImplementedError`` for it.
-* A task with an asset reference (``Asset.ref``) in its outlets. ``run_task`` raises
-  ``NotImplementedError`` for it.
-* The ``expanded_ti_count`` template variable. Only airflow-core computes it, so it is not set.
+* A task inside a mapped task group.
+* A task inside a task loop.
+* A task with an asset reference (``Asset.ref``) in its outlets.
+
+The ``expanded_ti_count`` of a mapped task is set only when its length comes from a literal list
+or from ``upstream``.
 
 The arguments and the result fields are in the :ref:`API reference <sdk-testing-api>`.

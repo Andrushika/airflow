@@ -5233,6 +5233,29 @@ class TestInProcessTestSupervisor:
         assert os.environ["AIRFLOW_CTX_DAG_ID"] == "set-before-the-run"
         assert "AIRFLOW_CTX_TASK_ID" not in os.environ
 
+    def test_start_leaves_the_params_of_the_dag_and_task_unchanged(self, make_ti_context, mocker):
+        client = mocker.MagicMock(spec=sdk_client.Client)
+        client.task_instances = mocker.create_autospec(sdk_client.TaskInstanceOperations, instance=True)
+        client.task_instances.start.return_value = make_ti_context(conf={"from_dag": 10, "from_task": 20})
+        with DAG(dag_id="test_dag", params={"from_dag": 1}) as dag:
+            task = BaseOperator(task_id="noop", params={"from_task": 2})
+        ti = TaskInstance(
+            id=uuid7(),
+            dag_version_id=uuid7(),
+            dag_id="test_dag",
+            task_id=task.task_id,
+            run_id="test_run",
+            try_number=1,
+            queue="default",
+        )
+
+        InProcessTestSupervisor.start(
+            what=ti, task=task, client=client, logger=mocker.MagicMock(spec=FilteringBoundLogger)
+        )
+
+        assert dag.params.dump() == {"from_dag": 1}
+        assert task.params.dump() == {"from_dag": 1, "from_task": 2}
+
     def test_inprocess_supervisor_comms_roundtrip(self):
         """
         Test that InProcessSupervisorComms correctly sends a message to the supervisor,

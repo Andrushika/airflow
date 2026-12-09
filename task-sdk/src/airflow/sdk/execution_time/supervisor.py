@@ -2625,6 +2625,24 @@ def _restore_task_runner_process_state() -> Generator[None, None, None]:
         os.environ.update(context_vars)
 
 
+@contextlib.contextmanager
+def _restore_param_values(task) -> Generator[None, None, None]:
+    """
+    Put back the values of the Dag's and task's Param objects, which the run's ``conf`` sets.
+
+    A worker parses a fresh Dag for each task. A task run in process reuses the same objects, so a
+    ``conf`` value must not become the default of the next run.
+    """
+    dag_params = getattr(task.get_dag(), "params", None) or {}
+    params = [*dag_params.values(), *(task.params or {}).values()]
+    values = [param.value for param in params]
+    try:
+        yield
+    finally:
+        for param, value in zip(params, values):
+            param.value = value
+
+
 @attrs.define(kw_only=True)
 class InProcessTestSupervisor(ActivitySubprocess):
     """A supervisor that runs tasks in-process for easier testing."""
@@ -2727,7 +2745,11 @@ class InProcessTestSupervisor(ActivitySubprocess):
 
         check_xcom_backend_supports_loops(task.dag)
         supervisor.comms = InProcessSupervisorComms(supervisor=supervisor)
-        with _restore_task_runner_process_state(), set_supervisor_comms(supervisor.comms):
+        with (
+            _restore_task_runner_process_state(),
+            _restore_param_values(task),
+            set_supervisor_comms(supervisor.comms),
+        ):
             supervisor.ti = what  # type: ignore[assignment]
 
             # We avoid calling `task_runner.startup()` because we are already inside a

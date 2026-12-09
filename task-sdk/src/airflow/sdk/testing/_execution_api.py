@@ -52,6 +52,7 @@ _NOT_FOUND = {"detail": {"reason": "not_found"}}
 ROUTES: dict[str, str] = {
     "PATCH /task-instances/{task_instance_id}/run": "_start_task_instance",
     "PATCH /task-instances/{task_instance_id}/state": "_accept",
+    "PUT /task-instances/{task_instance_id}/heartbeat": "_accept_heartbeat",
     "PUT /task-instances/{task_instance_id}/rtif": "_set_rendered_fields",
     "PATCH /task-instances/{task_instance_id}/rendered-map-index": "_set_rendered_map_index",
     "PATCH /task-instances/{task_instance_id}/skip-downstream": "_skip_downstream",
@@ -195,6 +196,9 @@ class InMemoryExecutionAPI:
             self.xcoms[key] = json.dumps(target)
         if succeeded and conf.getboolean("state_store", "clear_on_success", fallback=False):
             self.task_store.clear()
+        return httpx2.Response(204)
+
+    def _accept_heartbeat(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(204)
 
     def _get_previous_success(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:

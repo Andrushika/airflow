@@ -347,6 +347,8 @@ See :ref:`sdk-testing-tasks` for what a test gives, what it can assert and what 
 
 .. autoapiclass:: airflow.sdk.testing.TaskTestResult
 
+.. autoapiclass:: airflow.sdk.testing.AssetEventRecord
+
 Dag Importers
 -------------
 

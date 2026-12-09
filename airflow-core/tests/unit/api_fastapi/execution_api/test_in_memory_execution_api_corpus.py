@@ -19,8 +19,8 @@ Run every task of the example Dags for real and through ``run_task``, and compar
 
 Each Dag gets one real manual run: the scheduler's own state updates decide what runs next, and each
 task runs through the real Execution API and database, so it sees the XComs its upstream tasks really
-stored. The same task then runs through ``run_task`` with those upstream XComs and the run's type and
-partition key, and the two results are compared with the projection of ``test_in_memory_execution_api_contract``.
+stored. The same task then runs through ``run_task`` with those upstream XComs and the run's dates,
+type and partition key, and the two results are compared with the projection of ``test_in_memory_execution_api_contract``.
 
 Set ``RUN_TASK_CORPUS_REPORT`` to a file path to also write the outcomes there as JSON.
 """
@@ -277,7 +277,6 @@ def get_other_xcoms(session, dag_run: DagRunModel, operator: Any, return_value: 
 def get_upstream_values(session, dag_run: DagRunModel, operator: Any, notes: list[str]):
     """Return the XComs the real run stored for the direct upstream tasks, as run_task takes them."""
     upstream: dict[str, Any] = {}
-    mapped_upstream: dict[str, list[Any]] = {}
     upstream_xcoms: dict[tuple[str, str], Any] = {}
     dag = operator.get_dag()
     for upstream_id in sorted(operator.upstream_task_ids):
@@ -294,10 +293,10 @@ def get_upstream_values(session, dag_run: DagRunModel, operator: Any, notes: lis
             if ti.task_id == upstream_id and ti.map_index >= 0
         )
         if indexes and all(index in values for index in indexes):
-            mapped_upstream[upstream_id] = [values[index] for index in indexes]
+            upstream[upstream_id] = [values[index] for index in indexes]
         elif values:
             notes.append(f"mapped upstream {upstream_id!r} has return values for only {sorted(values)}")
-    return upstream, mapped_upstream, upstream_xcoms
+    return upstream, upstream_xcoms
 
 
 def project_server(
@@ -370,20 +369,18 @@ def project_in_memory(result) -> dict[str, Any]:
         "next": (result.next_method, result.next_kwargs),
         "reschedule_date": result.reschedule_date,
         "outlet_events": sorted(
-            (
-                event["dest_asset_key"]["name"],
-                event["dest_asset_key"]["uri"],
-                json.dumps(event["extra"], sort_keys=True),
-                tuple(event.get("source_alias_names", ())),
-            )
+            (event.name, event.uri, json.dumps(event.extra, sort_keys=True), event.source_alias_names)
             for event in result.outlet_events
         ),
     }
 
 
-def run_in_memory(operator: Any, dag_run: DagRunModel, *, map_index: int, notes: list[str], **kwargs):
+def run_in_memory(operator: Any, dag_run: DagRunModel, *, map_index: int, **kwargs):
+    start, end = dag_run.data_interval_start, dag_run.data_interval_end
     kwargs = {
         "logical_date": dag_run.logical_date,
+        "data_interval": None if start is None else (start, end),
+        "run_after": dag_run.run_after,
         "conf": dag_run.conf or None,
         "run_type": DagRunType(dag_run.run_type).value,
         "partition_key": dag_run.partition_key,
@@ -394,18 +391,7 @@ def run_in_memory(operator: Any, dag_run: DagRunModel, *, map_index: int, notes:
     with set_same_conditions(operator):
         try:
             with stop_if_blocked():
-                try:
-                    return project_in_memory(run_task(operator, **kwargs))
-                except ValueError as e:
-                    if "Pass data_interval" not in str(e):
-                        raise
-            notes.append("run_task needed the data interval of the real run")
-            start, end = dag_run.data_interval_start, dag_run.data_interval_end
-            if start is None or end is None:
-                raise ValueError("The real run has no data interval to give run_task")
-            data_interval = (start, end)
-            with stop_if_blocked():
-                return project_in_memory(run_task(operator, data_interval=data_interval, **kwargs))
+                return project_in_memory(run_task(operator, **kwargs))
         except BaseException as e:
             return {"run_task raised": describe_error(e)}
 
@@ -415,7 +401,7 @@ def run_on_server(session, dag_run: DagRunModel, ti, *, server_dag, memory_dag, 
     key = (ti.task_id, ti.map_index)
     before = {(t.task_id, t.map_index): t.state for t in dag_run.get_task_instances(session=session)}
     variables = {row.key: row.val for row in session.scalars(select(Variable))}
-    upstream, mapped_upstream, upstream_xcoms = get_upstream_values(
+    upstream, upstream_xcoms = get_upstream_values(
         session, dag_run, memory_dag.task_dict[ti.task_id], outcome.notes
     )
     ti_id = ti.id
@@ -453,9 +439,7 @@ def run_on_server(session, dag_run: DagRunModel, ti, *, server_dag, memory_dag, 
         memory_dag.task_dict[ti.task_id],
         dag_run,
         map_index=key[1],
-        notes=outcome.notes,
         upstream=upstream or None,
-        mapped_upstream=mapped_upstream or None,
         upstream_xcoms=upstream_xcoms or None,
         variables=variables or None,
     )

@@ -388,21 +388,16 @@ def process_params(
     *,
     suppress_exception: bool,
 ) -> dict[str, Any]:
-    """
-    Merge, validate params, and convert them into a simple dict.
-
-    Works on copies of the Param objects: setting ``dagrun_conf`` on the Dag's or task's own would keep
-    the value for the next run of the same in-memory Dag, such as one ``dag.test()`` runs.
-    """
+    """Merge, validate params, and convert them into a simple dict."""
     from airflow.sdk.configuration import conf
 
     dagrun_conf = dagrun_conf or {}
 
     params = ParamsDict(suppress_exception=suppress_exception)
     with contextlib.suppress(AttributeError):
-        params.update(copy.deepcopy(dag.params))
+        params.update(dag.params)
     if task.params:
-        params.update(copy.deepcopy(task.params))
+        params.update(task.params)
     if conf.getboolean("core", "dag_run_conf_overrides_params") and dagrun_conf:
         logger.debug("Updating task params (%s) with DagRun.conf (%s)", params, dagrun_conf)
         params.update(dagrun_conf)
