@@ -140,6 +140,8 @@ class InMemoryExecutionAPI:
         self.xcoms: dict[_XComKey, Any] = {}
         self.variables: dict[str, str] = {}
         self.connections: dict[str, ConnectionResponse] = {}
+        self.not_found_variables: list[str] = []
+        self.not_found_connections: list[str] = []
         self.task_store: dict[str, Any] = {}
         self.previous_success = PrevSuccessfulDagRunResponse()
         self.skipped_downstream: list[str | tuple[str, int]] = []
@@ -312,6 +314,7 @@ class InMemoryExecutionAPI:
     def _get_connection(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
         if conn := self.connections.get(match["connection_id"]):
             return httpx2.Response(200, content=conn.model_dump_json(by_alias=True))
+        self.not_found_connections.append(match["connection_id"])
         return httpx2.Response(404, json=_NOT_FOUND)
 
     def _list_variable_keys(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
@@ -326,6 +329,7 @@ class InMemoryExecutionAPI:
         key = match["variable_key"]
         if key in self.variables:
             return httpx2.Response(200, json={"key": key, "value": self.variables[key]})
+        self.not_found_variables.append(key)
         return httpx2.Response(404, json=_NOT_FOUND)
 
     def _set_variable(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:

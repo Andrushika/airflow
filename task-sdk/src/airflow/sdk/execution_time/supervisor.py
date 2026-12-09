@@ -2643,6 +2643,8 @@ class InProcessTestSupervisor(ActivitySubprocess):
             length_prefixed_frame_reader(self.handle_requests(log), on_close=self._on_socket_closed),
         )
         os.set_inheritable(child_sock.fileno(), True)
+        # A task can run another in process, and its own child processes still need its socket after.
+        previous_fd = os.environ.get("__AIRFLOW_SUPERVISOR_FD")
         os.environ["__AIRFLOW_SUPERVISOR_FD"] = str(child_sock.fileno())
 
         try:
@@ -2656,7 +2658,10 @@ class InProcessTestSupervisor(ActivitySubprocess):
             if requests in self._open_sockets:
                 self._on_socket_closed(requests)
             requests.close()
-            os.environ.pop("__AIRFLOW_SUPERVISOR_FD", None)
+            if previous_fd is None:
+                os.environ.pop("__AIRFLOW_SUPERVISOR_FD", None)
+            else:
+                os.environ["__AIRFLOW_SUPERVISOR_FD"] = previous_fd
 
     @classmethod
     def start(  # type: ignore[override]

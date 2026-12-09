@@ -5343,6 +5343,25 @@ class TestInProcessTestSupervisor:
 
         assert threading.active_count() == threads
 
+    @pytest.mark.parametrize("outer_fd", ["7", None], ids=["inside-another-task", "outside-a-task"])
+    def test_subprocess_socket_puts_back_the_supervisor_fd(self, outer_fd, mocker, monkeypatch):
+        if outer_fd is None:
+            monkeypatch.delenv("__AIRFLOW_SUPERVISOR_FD", raising=False)
+        else:
+            monkeypatch.setenv("__AIRFLOW_SUPERVISOR_FD", outer_fd)
+        supervisor = InProcessTestSupervisor(
+            id=TI_ID,
+            pid=12345,
+            process=mocker.Mock(spec=psutil.Process),
+            process_log=mocker.MagicMock(spec=FilteringBoundLogger),
+            client=mocker.MagicMock(spec=sdk_client.Client),
+        )
+
+        with supervisor._setup_subprocess_socket() as child_sock:
+            assert os.environ["__AIRFLOW_SUPERVISOR_FD"] == str(child_sock.fileno())
+
+        assert os.environ.get("__AIRFLOW_SUPERVISOR_FD") == outer_fd
+
     @patch("airflow.sdk.execution_time.request_handlers.mask_secret")
     def test_child_process_gets_a_response_through_the_real_socket(self, mock_mask_secret, mocker):
         """The same round trip, driven through the socket machinery a real child process uses."""

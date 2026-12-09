@@ -33,6 +33,7 @@ from sqlalchemy import delete, select
 
 from airflow.api_fastapi.execution_api.routes import execution_api_router
 from airflow.configuration import conf as core_conf
+from airflow.executors.workloads.task import ExecuteTask
 from airflow.models.asset import AssetEvent
 from airflow.models.connection import Connection
 from airflow.models.renderedtifields import RenderedTaskInstanceFields
@@ -815,7 +816,7 @@ def run_in_memory(build) -> dict[str, Any]:
     }
 
 
-def run_against_server(build, dag_maker, session, task_sdk_client) -> dict[str, Any]:
+def run_against_server(build, dag_maker, session) -> dict[str, Any]:
     dag_kwargs = DAG_KWARGS.get(build, {"schedule": None})
     with dag_maker("contract", params={"limit": 10}, serialized=True, **dag_kwargs):
         op, kwargs = build()
@@ -870,21 +871,12 @@ def run_against_server(build, dag_maker, session, task_sdk_client) -> dict[str, 
     session.commit()
     # A retry gives the task instance a new id, and the rows of this try keep the old one.
     ti_id = ti.id
+    workload_ti = TIModel.model_validate(ExecuteTask.make(ti).ti.model_dump())
 
     with time_machine.travel(NOW, tick=False):
-        outcome = run_task_in_process(
-            ti=TIModel(
-                id=ti.id,
-                task_id=ti.task_id,
-                dag_id=ti.dag_id,
-                run_id=ti.run_id,
-                try_number=ti.try_number,
-                map_index=ti.map_index,
-                dag_version_id=ti.dag_version_id,
-            ),
-            task=operator,
-            client=task_sdk_client,
-        )
+        # Without a client, the in-process API knows which task instance calls it, as a worker's
+        # token tells the server.
+        outcome = run_task_in_process(ti=workload_ti, task=operator)
     session.expire_all()
     rows = session.scalars(select(XComModelV2).where(XComModelV2.task_instance_id == ti.id)).all()
     after = {(t.task_id, t.map_index): t for t in dag_run.get_task_instances(session=session)}
@@ -941,10 +933,10 @@ def _clean_db(session):
 
 
 @pytest.mark.parametrize("build", SCENARIOS, ids=lambda build: build.__name__)
-def test_in_memory_matches_server(build, dag_maker, session, task_sdk_client):
+def test_in_memory_matches_server(build, dag_maker, session):
     in_memory = run_in_memory(build)
 
-    server = run_against_server(build, dag_maker, session, task_sdk_client)
+    server = run_against_server(build, dag_maker, session)
 
     assert in_memory == server
 

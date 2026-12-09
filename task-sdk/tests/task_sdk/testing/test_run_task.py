@@ -20,6 +20,7 @@ import os
 import signal
 import threading
 from datetime import UTC, datetime, timedelta, timezone
+from typing import ClassVar
 from unittest import mock
 
 import httpx2
@@ -44,7 +45,9 @@ from airflow.sdk import (
     task,
     task_group,
 )
+from airflow.sdk._shared.secrets_masker import _secrets_masker, redact
 from airflow.sdk.api.datamodels._generated import DagRun, DagRunState, DagRunType
+from airflow.sdk.bases.xcom import BaseXCom
 from airflow.sdk.definitions.timetables.assets import (
     AssetAndTimeSchedule,
     AssetOrTimeSchedule,
@@ -58,9 +61,10 @@ from airflow.sdk.definitions.timetables.trigger import (
     CronTriggerTimetable,
     DeltaTriggerTimetable,
 )
-from airflow.sdk.exceptions import ParamValidationError
+from airflow.sdk.exceptions import AirflowNotFoundException, AirflowRuntimeError, ParamValidationError
 from airflow.sdk.execution_time.cache import SecretCache
 from airflow.sdk.execution_time.secrets import EXECUTION_API_SECRETS_ONLY_ENV
+from airflow.sdk.log import mask_secret
 from airflow.sdk.testing import run_task
 from airflow.sdk.testing._execution_api import InMemoryExecutionAPI
 
@@ -305,6 +309,133 @@ def test_variables_and_connections_come_from_the_arguments_only():
 
     assert given.return_value == ["from-test", "test-host"]
     assert not_given.state == TaskInstanceState.FAILED
+
+
+class RegionCheckingXCom(BaseXCom):
+    checked: ClassVar[str] = ""
+
+    @classmethod
+    def store_value(cls, coordinate, key, value):
+        if cls.checked == "store_value":
+            assert Variable.get("backend_region") == "from-test"
+        return super().store_value(coordinate, key, value)
+
+    @classmethod
+    def load_value(cls, stored):
+        if cls.checked == "load_value":
+            assert Variable.get("backend_region") == "from-test"
+        return super().load_value(stored)
+
+
+@pytest.mark.parametrize("checked", ["store_value", "load_value"], ids=["upstream-store", "result-load"])
+@mock.patch.dict(os.environ, {"AIRFLOW_VAR_BACKEND_REGION": "from-host"})
+def test_xcom_backend_reads_the_variables_of_the_test(checked, monkeypatch):
+    monkeypatch.setattr(RegionCheckingXCom, "checked", checked)
+    for target in (
+        "airflow.sdk.testing.XCom",
+        "airflow.sdk.execution_time.task_runner.XCom",
+        "airflow.sdk.execution_time.xcom.XCom",
+    ):
+        monkeypatch.setattr(target, RegionCheckingXCom)
+    with DAG("xcom_backend_variables", schedule=None):
+
+        @task
+        def extract():
+            return 1
+
+        @task
+        def double(x):
+            return x * 2
+
+        op = double(extract())
+
+    result = run_task(op, upstream={"extract": 10}, variables={"backend_region": "from-test"})
+
+    assert result.return_value == 20
+
+
+@pytest.mark.enable_redact
+def test_secret_read_in_one_call_is_not_redacted_after_it(monkeypatch):
+    masker = _secrets_masker()
+    monkeypatch.setattr(masker, "patterns", set(masker.patterns))
+    monkeypatch.setattr(masker, "replacer", masker.replacer)
+    mask_secret("masked-before-the-call")
+    with DAG("masked_secret", schedule=None):
+
+        @task
+        def read():
+            return Variable.get("credential")
+
+        op = read()
+
+    result = run_task(op, variables={"credential": "masked-only-during-the-call"})
+
+    assert result.return_value == "masked-only-during-the-call"
+    assert redact("masked-only-during-the-call") == "masked-only-during-the-call"
+    assert redact("masked-before-the-call") == "***"
+
+
+def read_region():
+    @task
+    def read():
+        return Variable.get("region")
+
+    return read()
+
+
+def read_warehouse():
+    @task
+    def read():
+        return Connection.get("warehouse").host
+
+    return read()
+
+
+@pytest.mark.parametrize(
+    ("build", "environment", "error", "notes"),
+    [
+        pytest.param(
+            read_region,
+            {"AIRFLOW_VAR_REGION": "from-env"},
+            AirflowRuntimeError,
+            [
+                "run_task reads Variables only from its variables argument, so it ignored the "
+                "environment variable AIRFLOW_VAR_REGION."
+            ],
+            id="variable-in-env",
+        ),
+        pytest.param(
+            read_warehouse,
+            {"AIRFLOW_CONN_WAREHOUSE": "postgres://env-host:5432/db"},
+            AirflowNotFoundException,
+            [
+                "run_task reads Connections only from its connections argument, so it ignored the "
+                "environment variable AIRFLOW_CONN_WAREHOUSE."
+            ],
+            id="connection-in-env",
+        ),
+        pytest.param(
+            read_region, {"AIRFLOW_VAR_OTHER": "from-env"}, AirflowRuntimeError, [], id="variable-not-in-env"
+        ),
+        pytest.param(
+            read_warehouse,
+            {"AIRFLOW_CONN_OTHER": "postgres://env-host:5432/db"},
+            AirflowNotFoundException,
+            [],
+            id="connection-not-in-env",
+        ),
+    ],
+)
+def test_missing_secret_names_the_environment_variable_it_ignored(build, environment, error, notes):
+    with DAG("ignored_environment_variable", schedule=None):
+        op = build()
+
+    with mock.patch.dict(os.environ, environment):
+        result = run_task(op)
+
+    assert result.state == TaskInstanceState.FAILED
+    assert type(result.exception) is error
+    assert getattr(result.exception, "__notes__", []) == notes
 
 
 @mock.patch.dict(os.environ, {"AIRFLOW_CTX_DAG_ID": "set-before-the-call"})
