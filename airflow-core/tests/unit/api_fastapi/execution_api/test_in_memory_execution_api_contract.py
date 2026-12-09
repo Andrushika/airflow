@@ -32,6 +32,7 @@ from fastapi.routing import APIRoute, iter_route_contexts
 from sqlalchemy import delete, select
 from uuid6 import uuid7
 
+from airflow.api_fastapi.core_api.datamodels.dag_run import TriggerDAGRunPostBody
 from airflow.api_fastapi.execution_api.routes import execution_api_router
 from airflow.configuration import conf as core_conf
 from airflow.executors.workloads.task import ExecuteTask
@@ -56,6 +57,7 @@ from airflow.sdk import (
     AssetAlias,
     BaseOperator,
     Connection as SDKConnection,
+    Param,
     Variable as SDKVariable,
     get_current_context,
     task,
@@ -66,7 +68,7 @@ from airflow.sdk.definitions.timetables.trigger import (
     CronTriggerTimetable,
     DeltaTriggerTimetable,
 )
-from airflow.sdk.exceptions import AirflowSkipException, DownstreamTasksSkipped
+from airflow.sdk.exceptions import AirflowSkipException, DownstreamTasksSkipped, ParamValidationError
 from airflow.sdk.execution_time.supervisor import run_task_in_process
 from airflow.sdk.execution_time.xcom import XCom
 from airflow.sdk.serde import deserialize, serialize
@@ -154,6 +156,22 @@ def retry():
         raise ValueError("bad")
 
     return boom(), {}
+
+
+def fail_after_last_retry():
+    @task(retries=1)
+    def boom():
+        raise ValueError("bad")
+
+    return boom(), {"try_number": 2}
+
+
+def retry_on_second_try():
+    @task(retries=2)
+    def boom():
+        raise ValueError("bad")
+
+    return boom(), {"try_number": 2}
 
 
 def branch():
@@ -412,6 +430,18 @@ def read_literal_expansion_count():
         ]
 
     return read.expand(x=[10, 20, 30]), {"map_index": 1}
+
+
+def read_upstream_expansion_count():
+    @task
+    def extract():
+        return [0]
+
+    @task
+    def read(x, ti):
+        return [x, ti.map_index, ti.expanded_ti_count]
+
+    return read.expand(x=extract()), {"upstream": {"extract": [10, 20, 30]}, "map_index": 1}
 
 
 def render_expand_kwargs_count():
@@ -708,6 +738,23 @@ def read_partition_key():
     return read(), {"logical_date": None, "partition_key": "2026-03-05T00:00:00"}
 
 
+def read_triggered_data_interval():
+    return task(read_data_interval)(), {}
+
+
+def read_triggered_run_id_with_logical_date():
+    @task
+    def read(run_id):
+        return run_id
+
+    return read(), {}
+
+
+# Their server run is made as the REST API trigger route makes a manual run, due later than its logical
+# date, and run_task gets only that run's type and dates, so it works out the interval and run id itself.
+TRIGGERED = {read_triggered_data_interval, read_triggered_run_id_with_logical_date}
+
+
 DAG_KWARGS: dict[Callable, dict[str, Any]] = {
     read_scheduled_run: {
         "schedule": CronTriggerTimetable("0 0 * * *", timezone="UTC", interval=timedelta(hours=6))
@@ -760,6 +807,7 @@ SCENARIOS = [
     continuous,
     asset_schedule,
     read_literal_expansion_count,
+    read_upstream_expansion_count,
     render_expand_kwargs_count,
     seed_return_value_collision,
     push_reserved_loop_key,
@@ -782,6 +830,10 @@ SCENARIOS = [
     read_scheduled_run,
     latest_only_in_scheduled_run,
     read_partition_key,
+    fail_after_last_retry,
+    retry_on_second_try,
+    read_triggered_data_interval,
+    read_triggered_run_id_with_logical_date,
 ]
 
 
@@ -795,6 +847,15 @@ def get_run_values(dag_run) -> dict[str, Any]:
         "run_type": DagRunType(dag_run.run_type).value,
         "partition_key": dag_run.partition_key,
     }
+
+
+def get_scenario_run_values(build, dag_run) -> dict[str, Any] | None:
+    if build in DAG_KWARGS:
+        # run_task does not compute the dates of a run from the schedule.
+        return get_run_values(dag_run)
+    if build in TRIGGERED:
+        return {key: value for key, value in get_run_values(dag_run).items() if key != "data_interval"}
+    return None
 
 
 def run_in_memory(build, run_values: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -842,6 +903,15 @@ def create_server_run(build, dag_maker, session):
     run_kwargs: dict[str, Any] = {"partition_key": kwargs.get("partition_key")}
     if run_type := kwargs.get("run_type"):
         run_kwargs["run_type"] = run_type
+    if build in TRIGGERED:
+        body = TriggerDAGRunPostBody(logical_date=logical_date, run_after=NOW)
+        triggered = body.validate_context(dag_maker.serialized_dag)
+        run_kwargs.update(
+            run_id=triggered["run_id"],
+            data_interval=triggered["data_interval"],
+            run_after=triggered["run_after"],
+            run_type=DagRunType.MANUAL,
+        )
     if run_type in ("scheduled", "backfill"):
         # The run the timetable gives the scheduler for this logical date.
         info = next(
@@ -856,14 +926,25 @@ def create_server_run(build, dag_maker, session):
     tis = {(ti.task_id, ti.map_index): ti for ti in dag_run.get_task_instances(session=session)}
 
     def store_return_value(task_id: str, map_index: int, value: Any) -> None:
-        multiple_outputs = getattr(dag_maker.dag.task_dict[task_id], "multiple_outputs", False)
+        upstream_task = dag_maker.dag.task_dict[task_id]
+        multiple_outputs = getattr(upstream_task, "multiple_outputs", False)
         ti_id = tis[task_id, map_index].id
         if multiple_outputs and isinstance(value, dict):
             for key, item in value.items():
                 # The whole value replaces a "return_value" key, as the task runner writes it last.
                 if key != XCOM_RETURN_KEY:
                     session.add(XComModelV2(key=key, value=serialize(item), task_instance_id=ti_id))
-        session.add(XComModelV2(key=XCOM_RETURN_KEY, value=serialize(value), task_instance_id=ti_id))
+        # The task runner gives the length that a mapped downstream task expands over.
+        has_mapped_dependant = next(upstream_task.iter_mapped_dependants(), None) is not None
+        mapped_length = len(value) if map_index == -1 and has_mapped_dependant else None
+        session.add(
+            XComModelV2(
+                key=XCOM_RETURN_KEY,
+                value=serialize(value),
+                task_instance_id=ti_id,
+                mapped_length=mapped_length,
+            )
+        )
 
     for task_id, value in kwargs.get("upstream", {}).items():
         if dag_maker.dag.task_dict[task_id].is_mapped:
@@ -877,9 +958,16 @@ def create_server_run(build, dag_maker, session):
         session.add(Variable(key=key, val=value))
     for conn_id, host in kwargs.get("connections", {}).items():
         session.add(Connection(conn_id=conn_id, conn_type="postgres", host=host))
-    ti = tis[operator.task_id, kwargs.get("map_index", -1)]
+    map_index = kwargs.get("map_index", -1)
+    if (operator.task_id, map_index) not in tis:
+        # A task mapped over an upstream value is expanded once that value is stored, as the
+        # scheduler does.
+        session.flush()
+        expanded, _ = tis[operator.task_id, -1].expand_mapped_task(session=session)
+        tis.update({(t.task_id, t.map_index): t for t in expanded})
+    ti = tis[operator.task_id, map_index]
     ti.state = TaskInstanceState.QUEUED
-    ti.try_number = 1
+    ti.try_number = kwargs.get("try_number", 1)
     session.commit()
     return operator, dag_run, ti
 
@@ -951,12 +1039,33 @@ def _clean_db(session):
 @pytest.mark.parametrize("build", SCENARIOS, ids=lambda build: build.__name__)
 def test_in_memory_matches_server(build, dag_maker, session):
     operator, dag_run, ti = create_server_run(build, dag_maker, session)
-    # run_task does not compute the dates of a run from the schedule, so it gets those of the real run.
-    in_memory = run_in_memory(build, get_run_values(dag_run) if build in DAG_KWARGS else None)
+    in_memory = run_in_memory(build, get_scenario_run_values(build, dag_run))
 
     server = run_on_server(operator, dag_run, ti, session)
 
     assert in_memory == server
+
+
+# When conf does not override params, the task runner does not validate conf, but airflow-core still
+# refuses to create the run.
+@pytest.mark.parametrize("conf_overrides_params", ["True", "False"])
+def test_conf_the_params_refuse_is_refused_in_memory(conf_overrides_params, dag_maker):
+    params = {"limit": Param(10, type="integer")}
+    conf = {"limit": "many"}
+    with dag_maker("contract", params=params, serialized=True, schedule=None):
+        no_conf()
+    with pytest.raises(ParamValidationError) as server:
+        dag_maker.create_dagrun(logical_date=LOGICAL_DATE, conf=conf)
+    with DAG("contract", params=params, schedule=None):
+        op, _ = no_conf()
+
+    with (
+        conf_vars({("core", "dag_run_conf_overrides_params"): conf_overrides_params}),
+        pytest.raises(ParamValidationError) as in_memory,
+    ):
+        run_task(op, conf=conf, logical_date=LOGICAL_DATE)
+
+    assert (type(in_memory.value), str(in_memory.value)) == (type(server.value), str(server.value))
 
 
 EXPECTED_ANSWERED = {
