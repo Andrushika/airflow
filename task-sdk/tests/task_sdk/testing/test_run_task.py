@@ -74,7 +74,7 @@ from airflow.sdk.serde import (
     deserialize,
     serialize,
 )
-from airflow.sdk.testing import AssetEventRecord, run_task
+from airflow.sdk.testing import AssetEventRecord, TriggeredDagRunRecord, run_task
 from airflow.sdk.testing._execution_api import REFUSED_ROUTES, InMemoryExecutionAPI
 
 from tests_common.test_utils.config import conf_vars
@@ -230,13 +230,109 @@ def test_outlet_events():
 
 
 @pytest.mark.parametrize(
+    ("kwargs", "state", "expected"),
+    [
+        pytest.param(
+            {"conf": {"day": "{{ ds }}"}},
+            TaskInstanceState.SUCCESS,
+            TriggeredDagRunRecord(
+                dag_id="load_eu",
+                run_id="manual__2026-03-05T08:30:00+00:00",
+                logical_date=NOW,
+                conf={"day": "2026-03-05"},
+            ),
+            id="defaults",
+        ),
+        pytest.param(
+            {
+                "trigger_run_id": "load_{{ ds }}",
+                "logical_date": "{{ logical_date }}",
+                "run_after": NOW,
+                "reset_dag_run": True,
+                "note": "from a test",
+            },
+            TaskInstanceState.SUCCESS,
+            TriggeredDagRunRecord(
+                dag_id="load_eu",
+                run_id="load_2026-03-05",
+                logical_date=LOGICAL_DATE,
+                run_after=NOW,
+                reset_dag_run=True,
+                note="from a test",
+            ),
+            id="every-field",
+        ),
+        pytest.param(
+            {"trigger_run_id": "load", "wait_for_completion": True, "deferrable": True},
+            TaskInstanceState.DEFERRED,
+            TriggeredDagRunRecord(dag_id="load_eu", run_id="load", logical_date=NOW),
+            id="deferred",
+        ),
+    ],
+)
+@time_machine.travel(NOW, tick=False)
+def test_triggered_dag_run_is_recorded(kwargs, state, expected):
+    with DAG("caller", schedule=None, params={"region": "eu"}):
+        op = TriggerDagRunOperator(task_id="trigger", trigger_dag_id="load_{{ params.region }}", **kwargs)
+
+    result = run_task(op, logical_date=LOGICAL_DATE)
+
+    assert (result.state, result.triggered_dag_runs) == (state, [expected])
+    assert result.xcoms["trigger_run_id"] == expected.run_id
+
+
+@pytest.mark.parametrize(
+    ("skip_when_already_exists", "state"),
+    [
+        pytest.param(True, TaskInstanceState.SKIPPED, id="skip"),
+        pytest.param(False, TaskInstanceState.FAILED, id="fail"),
+    ],
+)
+def test_trigger_of_the_run_the_task_is_in_finds_it_exists(skip_when_already_exists, state):
+    with DAG("caller", schedule=None):
+        op = TriggerDagRunOperator(
+            task_id="trigger",
+            trigger_dag_id="{{ dag.dag_id }}",
+            trigger_run_id="{{ run_id }}",
+            skip_when_already_exists=skip_when_already_exists,
+        )
+
+    result = run_task(op)
+
+    assert (result.state, result.triggered_dag_runs) == (state, [])
+
+
+def test_second_trigger_of_a_run_finds_it_exists():
+    client = build_api().build_client()
+
+    first = client.dag_runs.trigger("load", "r", conf={"n": 1})
+    second = client.dag_runs.trigger("load", "r", conf={"n": 2})
+    other = client.dag_runs.trigger("load", "r2")
+
+    assert [first.ok, second.error, other.ok] == [True, ErrorType.DAGRUN_ALREADY_EXISTS, True]
+
+
+@pytest.mark.parametrize(
     ("build", "message"),
     [
         pytest.param(
-            lambda: TriggerDagRunOperator(task_id="trigger", trigger_dag_id="other"),
-            "run_task does not support a task that triggers a Dag run "
-            "(Execution API request: POST /dag-runs/{dag_id}/{run_id})",
-            id="trigger-dag-run",
+            lambda: TriggerDagRunOperator(
+                task_id="trigger", trigger_dag_id="other", wait_for_completion=True, poke_interval=0
+            ),
+            "run_task does not support a task that reads the state of a Dag run "
+            "(Execution API request: GET /dag-runs/{dag_id}/{run_id}/state)",
+            id="trigger-dag-run-and-wait",
+        ),
+        pytest.param(
+            lambda: TriggerDagRunOperator(
+                task_id="trigger",
+                trigger_dag_id="{{ dag.dag_id }}",
+                trigger_run_id="{{ run_id }}",
+                reset_dag_run=True,
+            ),
+            "run_task does not support a task that clears a Dag run "
+            "(Execution API request: POST /dag-runs/{dag_id}/{run_id}/clear)",
+            id="trigger-dag-run-and-reset",
         ),
         pytest.param(
             lambda: ExternalTaskSensor(task_id="wait", external_dag_id="other", poke_interval=1, timeout=2),
@@ -1084,6 +1180,46 @@ def build_consumer():
     return consume(one(), each.expand(x=[1, 2]))
 
 
+def over_literal(extracted):
+    return [1, 2, 3]
+
+
+def over_nothing(extracted):
+    return []
+
+
+def over_upstream(extracted):
+    return extracted
+
+
+def over_derived_value(extracted):
+    return extracted.map(str)
+
+
+def build_in_mapped_group(expand=over_literal):
+    @task
+    def extract():
+        return [0]
+
+    @task
+    def double(x):
+        return x
+
+    @task_group
+    def group(x):
+        return double(x)
+
+    return group.expand(x=expand(extract()))
+
+
+def build_reader_of_mapped_group():
+    @task
+    def collect(values):
+        return list(values)
+
+    return collect(build_in_mapped_group())
+
+
 def build_with_asset_reference():
     @task(outlets=[Asset.ref(name="orders")])
     def publish():
@@ -1106,6 +1242,9 @@ def build_stub():
         pytest.param(build_plain, {"map_index": 3}, ValueError, "takes no map_index", id="index-unmapped"),
         pytest.param(build_plain, {"map_index": -2}, ValueError, "takes no map_index", id="index-below"),
         pytest.param(build_mapped, {}, ValueError, "needs a map_index", id="mapped-without-index"),
+        pytest.param(
+            build_in_mapped_group, {}, ValueError, "needs a map_index", id="in-mapped-group-without-index"
+        ),
         pytest.param(
             build_plain, {"upstream": {"plain": 1}}, ValueError, "the task that runs", id="upstream-own"
         ),
@@ -1132,6 +1271,13 @@ def build_stub():
             TypeError,
             "one per map index, got dict",
             id="mapped-upstream-dict",
+        ),
+        pytest.param(
+            build_reader_of_mapped_group,
+            {"upstream": {"group.double": 1}},
+            TypeError,
+            "one per map index, got int",
+            id="upstream-in-mapped-group-not-a-list",
         ),
         pytest.param(
             build_plain, {"variables": {"cfg": {"a": 1}}}, TypeError, "Variables hold text", id="variable"
@@ -1276,6 +1422,13 @@ def build_reader_of_two():
             id="partial",
         ),
         pytest.param(
+            lambda: build_in_mapped_group(over_upstream),
+            {"map_index": 0},
+            "Task 'group.double' takes XComs of 'extract' as arguments, and the test does not give them. "
+            'Pass upstream={"extract": <value>}, also when a value is None.',
+            id="mapped-group-expand",
+        ),
+        pytest.param(
             build_reader_of_two,
             {"upstream_xcoms": {("first", "note"): "x"}},
             "Task 'combine' takes XComs of 'second' as arguments, and the test does not give them. "
@@ -1327,6 +1480,18 @@ def build_mapped_over_nothing():
             {"map_index": 0},
             "'double' expands to 0 task instances, so it has no map_index 0",
             id="empty",
+        ),
+        pytest.param(
+            build_in_mapped_group,
+            {"map_index": 3},
+            "'group.double' expands to 3 task instances, so it has no map_index 3",
+            id="mapped-group",
+        ),
+        pytest.param(
+            lambda: build_in_mapped_group(over_nothing),
+            {"map_index": 0},
+            "'group.double' expands to 0 task instances, so it has no map_index 0",
+            id="empty-mapped-group",
         ),
     ],
 )
@@ -1448,7 +1613,7 @@ def test_mapped_upstream_with_multiple_outputs_stores_each_key():
     assert result.return_value == [3, 4]
 
 
-def build_api() -> InMemoryExecutionAPI:
+def build_api(**kwargs) -> InMemoryExecutionAPI:
     dag_run = DagRun(
         dag_id="d",
         run_id="r",
@@ -1464,7 +1629,7 @@ def build_api() -> InMemoryExecutionAPI:
         consumed_asset_events=[],
         partition_key=None,
     )
-    api = InMemoryExecutionAPI(dag_run, max_tries=0, should_retry=False, mapped_tasks={})
+    api = InMemoryExecutionAPI(dag_run, max_tries=0, should_retry=False, **{"mapped_tasks": {}, **kwargs})
     api.variables.update({"a": "1", "b": "2", "c": "3"})
     return api
 
@@ -1507,21 +1672,166 @@ def test_task_outside_a_dag_is_rejected():
         run_task(op)
 
 
-def test_task_in_a_mapped_task_group_is_not_supported():
+def build_mapped_group_dag(expand):
     with DAG("mapped_group", schedule=None) as dag:
 
         @task
-        def inner(x):
-            return x
+        def extract():
+            return [0]
+
+        @task
+        def double(x, ti):
+            return [x * 2, ti.map_index, ti.expanded_ti_count]
+
+        @task
+        def describe(doubled):
+            return f"got {doubled}"
+
+        @task
+        def collect(values):
+            return list(values)
 
         @task_group
         def group(x):
-            inner(x)
+            return describe(double(x))
 
-        group.expand(x=[1, 2])
+        group.expand(x=expand(extract()))
+        collect(dag.get_task("group.double").output)
+    return dag
 
-    with pytest.raises(NotImplementedError, match="mapped task group"):
-        run_task(dag.get_task("group.inner"), map_index=0)
+
+def build_nested_groups_dag():
+    with DAG("nested_groups", schedule=None) as dag:
+
+        @task
+        def cell(a, b, ti):
+            return [a, b, ti.expanded_ti_count]
+
+        @task_group
+        def inner(a, b):
+            cell(a, b)
+
+        @task_group
+        def outer(a):
+            inner.partial(a=a).expand(b=["x", "y"])
+
+        outer.expand(a=[1, 2, 3])
+    return dag
+
+
+def build_group_of_kwargs_dag():
+    with DAG("group_of_kwargs", schedule=None) as dag:
+
+        @task
+        def join(a, b):
+            return f"{a}{b}"
+
+        @task_group
+        def group(a, b):
+            join(a, b)
+
+        group.expand_kwargs([{"a": 1, "b": "x"}, {"a": 2, "b": "y"}])
+    return dag
+
+
+@pytest.mark.parametrize(
+    ("build", "task_id", "kwargs", "expected"),
+    [
+        pytest.param(
+            lambda: build_mapped_group_dag(over_literal),
+            "group.double",
+            {"map_index": 1},
+            [4, 1, 3],
+            id="group-argument",
+        ),
+        pytest.param(
+            lambda: build_mapped_group_dag(over_upstream),
+            "group.double",
+            {"upstream": {"extract": [10, 20, 30]}, "map_index": 2},
+            [60, 2, 3],
+            id="group-argument-from-upstream",
+        ),
+        pytest.param(
+            lambda: build_mapped_group_dag(over_literal),
+            "group.describe",
+            {"upstream": {"group.double": [2, 4, 6]}, "map_index": 1},
+            "got 4",
+            id="task-of-the-same-group",
+        ),
+        pytest.param(
+            lambda: build_mapped_group_dag(over_literal),
+            "collect",
+            {"upstream": {"group.double": [2, 4, 6]}},
+            [2, 4, 6],
+            id="task-outside-the-group",
+        ),
+        pytest.param(
+            build_nested_groups_dag, "outer.inner.cell", {"map_index": 3}, [1, "y", 6], id="nested-groups"
+        ),
+        pytest.param(build_group_of_kwargs_dag, "group.join", {"map_index": 1}, "2y", id="expand-kwargs"),
+    ],
+)
+def test_task_in_a_mapped_task_group(build, task_id, kwargs, expected):
+    result = run_task(build().get_task(task_id), **kwargs)
+
+    assert (result.state, result.return_value) == (TaskInstanceState.SUCCESS, expected)
+
+
+def test_count_of_a_group_run_task_cannot_work_out_is_refused():
+    dag = build_mapped_group_dag(over_derived_value)
+
+    with pytest.raises(NotImplementedError) as refused:
+        run_task(
+            dag.get_task("group.describe"),
+            upstream={"extract": [10, 20], "group.double": [1, 2]},
+            map_index=1,
+        )
+
+    assert str(refused.value) == (
+        "run_task does not support a task that counts the instances of its own mapped task, and run_task "
+        "cannot work out their number from the values the test gives "
+        "(Execution API request: GET /task-instances/count)"
+    )
+
+
+OTHER_COUNT = {
+    "detail": {
+        "reason": "not implemented in memory",
+        "message": "run_task does not support a task that counts task instances other than those of its "
+        "own mapped task in this Dag run (Execution API request: GET /task-instances/count)",
+    }
+}
+
+
+@pytest.mark.parametrize(
+    ("query", "status", "body"),
+    [
+        pytest.param("dag_id=d&task_ids=g.t&run_ids=r", 200, 3, id="own-task"),
+        pytest.param("dag_id=d&task_ids=g.u&run_ids=r", 501, OTHER_COUNT, id="other-task"),
+        pytest.param("dag_id=d&task_ids=g.t&task_ids=g.u&run_ids=r", 501, OTHER_COUNT, id="two-tasks"),
+        pytest.param("dag_id=d&task_ids=g.t&run_ids=r2", 501, OTHER_COUNT, id="other-run"),
+        pytest.param("dag_id=e&task_ids=g.t&run_ids=r", 501, OTHER_COUNT, id="other-dag"),
+        pytest.param("dag_id=d&task_ids=g.t&run_ids=r&states=success", 501, OTHER_COUNT, id="by-state"),
+        pytest.param("dag_id=d&task_ids=g.t&run_ids=r&map_index=0", 501, OTHER_COUNT, id="by-map-index"),
+        pytest.param("dag_id=d&task_group_id=g&run_ids=r", 501, OTHER_COUNT, id="by-group"),
+    ],
+)
+def test_count_answers_only_the_own_mapped_task_in_this_run(query, status, body):
+    api = build_api(mapped_tasks={"g.t": True, "g.u": True}, task_coordinates=("g.t", 1), expanded_ti_count=3)
+
+    response = api(httpx2.Request("GET", f"http://in-memory.invalid./task-instances/count?{query}"))
+
+    assert (response.status_code, response.json()) == (status, body)
+
+
+def test_count_of_an_unmapped_task_is_refused():
+    api = build_api(mapped_tasks={"t": False}, task_coordinates=("t", -1))
+
+    response = api(
+        httpx2.Request("GET", "http://in-memory.invalid./task-instances/count?dag_id=d&task_ids=t&run_ids=r")
+    )
+
+    assert (response.status_code, response.json()) == (501, OTHER_COUNT)
 
 
 def test_dates_in_another_zone_reach_the_task_in_utc():
@@ -1611,11 +1921,16 @@ def test_refusal_is_reported_when_a_later_step_fails(finalize):
     error = RuntimeError("finalizer failed")
     finalize.side_effect = error
     with DAG("finalizer_error", schedule=None):
-        trigger = TriggerDagRunOperator(task_id="trigger", trigger_dag_id="other")
+
+        @task
+        def count_runs(ti):
+            return ti.get_dr_count(dag_id="other")
+
+        count = count_runs()
         wait = WaitThenFinish(task_id="wait")
 
-    with pytest.raises(NotImplementedError, match="POST /dag-runs/") as refused:
-        run_task(trigger)
+    with pytest.raises(NotImplementedError, match="GET /dag-runs/count") as refused:
+        run_task(count)
     with pytest.raises(RuntimeError) as ordinary:
         run_task(wait)
 

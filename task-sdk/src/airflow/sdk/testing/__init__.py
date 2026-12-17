@@ -95,7 +95,7 @@ from airflow.sdk.testing._execution_api import InMemoryExecutionAPI
 if TYPE_CHECKING:
     from airflow.sdk import DAG, Asset, Connection
 
-__all__ = ["AssetEventRecord", "TaskTestResult", "run_task"]
+__all__ = ["AssetEventRecord", "TaskTestResult", "TriggeredDagRunRecord", "run_task"]
 
 # The names airflow-core's EnvironmentVariablesBackend reads, followed by the upper-cased key.
 _VARIABLE_ENV_PREFIX = "AIRFLOW_VAR_"
@@ -129,6 +129,31 @@ class AssetEventRecord:
 
 
 @attrs.define(frozen=True)
+class TriggeredDagRunRecord:
+    """
+    A Dag run the task asked Airflow to create.
+
+    .. note:: |experimental|
+
+    :param dag_id: The Dag of the run.
+    :param run_id: The run id of the run.
+    :param logical_date: The logical date the task gave the run, if any.
+    :param run_after: The date the task gave the run to start after, if any.
+    :param conf: The ``conf`` of the run.
+    :param reset_dag_run: Whether the task asked to clear the run if it exists already.
+    :param note: The note the task gave the run, if any.
+    """
+
+    dag_id: str
+    run_id: str
+    logical_date: datetime | None = None
+    run_after: datetime | None = None
+    conf: dict[str, Any] = attrs.field(factory=dict)
+    reset_dag_run: bool = False
+    note: str | None = None
+
+
+@attrs.define(frozen=True)
 class TaskTestResult:
     """
     What happened when ``run_task`` ran a task.
@@ -149,6 +174,11 @@ class TaskTestResult:
     :param outlet_events: The asset events the run records for the task: one for each asset in its
         ``outlets``, with the ``extra`` the task set, and those the task sent through an alias.
     :param variables: Every Variable after the run, by key.
+    :param triggered_dag_runs: The Dag runs the task asked Airflow to create, in order, whatever state
+        the task ended in. A real server refuses a request when the Dag does not exist, has import errors,
+        does not allow runs that a task triggers or rejects the run id, logical date or conf, or when a
+        run with that run id exists from before. ``run_task`` cannot see these cases, so it records each
+        request as if none of them holds.
     :param trigger_classpath: The class of the trigger the task deferred to, if it deferred.
     :param trigger_kwargs: The keyword arguments of that trigger.
     :param next_method: The method the task resumes with after the trigger fires.
@@ -168,6 +198,7 @@ class TaskTestResult:
     skipped_downstream: list[str | tuple[str, int]] = attrs.field(factory=list)
     outlet_events: list[AssetEventRecord] = attrs.field(factory=list)
     variables: dict[str, str] = attrs.field(factory=dict)
+    triggered_dag_runs: list[TriggeredDagRunRecord] = attrs.field(factory=list)
     trigger_classpath: str | None = None
     trigger_kwargs: dict[str, Any] | None = None
     next_method: str | None = None
@@ -213,10 +244,10 @@ def run_task(
 
     :param task: The operator, mapped operator, or the result of calling a ``@task`` function. It
         must be in a Dag.
-    :param upstream: Return values of upstream tasks, by task id. For a mapped upstream task, give a
-        list with one return value per map index. For a task with ``multiple_outputs``, each key of
-        its dict is stored too. Each task whose XCom the arguments of the task take must be here or
-        in ``upstream_xcoms``, also when its value is ``None``.
+    :param upstream: Return values of upstream tasks, by task id. For a mapped upstream task, or one in
+        a mapped task group, give a list with one return value per map index. For a task with
+        ``multiple_outputs``, each key of its dict is stored too. Each task whose XCom the arguments of
+        the task take must be here or in ``upstream_xcoms``, also when its value is ``None``.
     :param upstream_xcoms: Other XComs of upstream tasks, as ``{(task_id, key): value}``. The task
         must not be mapped, and the key must not be ``return_value``: that is the value in
         ``upstream``.
@@ -234,8 +265,8 @@ def run_task(
     :param previous_success: The latest earlier run of the Dag that succeeded, as its
         ``data_interval_start``, ``data_interval_end``, ``start_date`` and ``end_date``. If not given,
         there is no such run.
-    :param map_index: The map index of the task instance to run. When ``run_task`` knows the number of
-        instances, it must be below that number.
+    :param map_index: The map index of the task instance to run, for a mapped task or a task in a
+        mapped task group. When ``run_task`` knows the number of instances, it must be below that number.
     :param try_number: The attempt to run, which decides between ``up_for_retry`` and ``failed``.
     :param triggering_asset_events: The ``extra`` of each asset event that triggered the run.
     :param run_type: The type of the run. If not given, it is ``asset_triggered`` when
@@ -391,6 +422,18 @@ def run_task(
         rendered_map_index=api.rendered_map_index,
         skipped_downstream=api.skipped_downstream,
         variables=dict(api.variables),
+        triggered_dag_runs=[
+            TriggeredDagRunRecord(
+                dag_id=dag_id,
+                run_id=run_id,
+                logical_date=payload.logical_date,
+                run_after=payload.run_after,
+                conf=payload.conf or {},
+                reset_dag_run=bool(payload.reset_dag_run),
+                note=payload.note,
+            )
+            for dag_id, run_id, payload in api.triggered_dag_runs
+        ],
     )
     if isinstance(outcome.msg, SucceedTask):
         return attrs.evolve(result, outlet_events=_get_recorded_outlet_events(outcome.msg, partition_key))
@@ -457,11 +500,11 @@ def _count_mapped_instances(
     """
     Return the number of instances of a mapped task, as the server gives it in ``expanded_ti_count``.
 
-    A length comes from a literal list or from an upstream value: the value of an unmapped upstream
-    task, or the list of return values of a mapped one. If a length is not known, the count is None.
+    That is the product of the lengths of the expand input of the task, if it is mapped, and of each
+    mapped task group it is in. A length comes from a literal list or from an upstream value: the value
+    of an unmapped upstream task, or the list of return values of a mapped one. If a length is not
+    known, the count is None.
     """
-    if not isinstance(operator, MappedOperator):
-        return None
 
     def get_length(value: Any) -> int | None:
         if isinstance(value, PlainXComArg) and value.key == XCom.XCOM_RETURN_KEY:
@@ -471,11 +514,21 @@ def _count_mapped_instances(
             return None
         return len(value) if isinstance(value, Sized) else None
 
-    expand_input = operator._get_specified_expand_input()
-    if isinstance(expand_input, DictOfListsExpandInput):
-        lengths = [get_length(value) for value in expand_input.value.values()]
-        return None if None in lengths else math.prod(cast("list[int]", lengths))
-    return get_length(expand_input.value)
+    expand_inputs = [group._expand_input for group in operator.iter_mapped_task_groups()]
+    if isinstance(operator, MappedOperator):
+        expand_inputs.append(operator._get_specified_expand_input())
+    if not expand_inputs:
+        return None
+    lengths = [
+        get_length(value)
+        for expand_input in expand_inputs
+        for value in (
+            expand_input.value.values()
+            if isinstance(expand_input, DictOfListsExpandInput)
+            else [expand_input.value]
+        )
+    ]
+    return None if None in lengths else math.prod(cast("list[int]", lengths))
 
 
 def _validate_conf_against_dag_params(dag: DAG, conf: Mapping[str, Any]) -> None:
@@ -503,17 +556,15 @@ def _check_arguments(
     """Reject arguments that describe a run Airflow cannot make, which would give a wrong result."""
     if operator.is_stub:
         raise NotImplementedError("run_task does not support a task that a language SDK runs (@task.stub)")
-    if operator.get_closest_mapped_task_group() is not None:
-        raise NotImplementedError("run_task does not support a task inside a mapped task group")
     if get_enclosing_loop(operator) is not None:
         raise NotImplementedError("run_task does not support a task inside a task loop")
     if any(isinstance(outlet, AssetRef) for outlet in operator.outlets):
         raise NotImplementedError("run_task does not support an asset reference in the outlets of a task")
     if try_number < 1:
         raise ValueError(f"try_number starts at 1, got {try_number}")
-    if isinstance(operator, MappedOperator) and map_index < 0:
+    if _is_mapped(operator) and map_index < 0:
         raise ValueError(f"{operator.task_id!r} is mapped, so it needs a map_index from 0")
-    if not isinstance(operator, MappedOperator) and map_index != -1:
+    if not _is_mapped(operator) and map_index != -1:
         raise ValueError(f"{operator.task_id!r} is not mapped, so it takes no map_index, got {map_index}")
     for task_id, value in upstream.items():
         if task_id == operator.task_id:

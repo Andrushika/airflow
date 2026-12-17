@@ -37,6 +37,7 @@ from airflow.configuration import conf as core_conf
 from airflow.executors.workloads.task import ExecuteTask
 from airflow.models.asset import AssetEvent
 from airflow.models.connection import Connection
+from airflow.models.dagrun import DagRun as DagRunModel
 from airflow.models.renderedtifields import RenderedTaskInstanceFields
 from airflow.models.task_state_store import TaskStateStoreModel
 from airflow.models.taskreschedule import TaskReschedule
@@ -47,6 +48,7 @@ from airflow.providers.standard.operators.bash import BashOperator
 from airflow.providers.standard.operators.empty import EmptyOperator
 from airflow.providers.standard.operators.latest_only import LatestOnlyOperator
 from airflow.providers.standard.operators.python import PythonOperator
+from airflow.providers.standard.operators.trigger_dagrun import TriggerDagRunOperator
 from airflow.providers.standard.sensors.external_task import ExternalTaskMarker
 from airflow.providers.standard.sensors.python import PythonSensor
 from airflow.providers.standard.triggers.temporal import TimeDeltaTrigger
@@ -60,6 +62,7 @@ from airflow.sdk import (
     Variable as SDKVariable,
     get_current_context,
     task,
+    task_group,
 )
 from airflow.sdk.api.datamodels._generated import DagRun, DagRunState, DagRunType, TaskInstance as TIModel
 from airflow.sdk.definitions.timetables.assets import (
@@ -737,6 +740,154 @@ def mark_external_task():
     return ExternalTaskMarker(task_id="mark", external_dag_id="child", external_task_id="child_task"), {}
 
 
+TARGET_DAG_ID = "target"
+
+
+def trigger_dag_run():
+    op = TriggerDagRunOperator(
+        task_id="trigger", trigger_dag_id=TARGET_DAG_ID, trigger_run_id="triggered", conf={"day": "{{ ds }}"}
+    )
+    return op, {}
+
+
+def trigger_dag_run_and_wait_deferred():
+    op = TriggerDagRunOperator(
+        task_id="trigger",
+        trigger_dag_id=TARGET_DAG_ID,
+        trigger_run_id="triggered",
+        logical_date="{{ logical_date }}",
+        wait_for_completion=True,
+        deferrable=True,
+    )
+    return op, {}
+
+
+def trigger_own_run_and_skip():
+    op = TriggerDagRunOperator(
+        task_id="trigger",
+        trigger_dag_id="{{ dag.dag_id }}",
+        trigger_run_id="{{ run_id }}",
+        skip_when_already_exists=True,
+    )
+    return op, {}
+
+
+def trigger_own_run_and_fail():
+    op = TriggerDagRunOperator(
+        task_id="trigger", trigger_dag_id="{{ dag.dag_id }}", trigger_run_id="{{ run_id }}"
+    )
+    return op, {}
+
+
+# Their server run needs the Dag they trigger.
+TRIGGERS_TARGET_DAG = {trigger_dag_run, trigger_dag_run_and_wait_deferred}
+
+
+def build_group(*, describe_after: bool = False):
+    @task
+    def double(x, ti):
+        return [x * 2, ti.map_index, ti.expanded_ti_count, get_current_context().get("expanded_ti_count")]
+
+    @task
+    def describe(doubled):
+        return f"got {doubled}"
+
+    @task_group
+    def group(x):
+        return describe(double(x)) if describe_after else double(x)
+
+    return group
+
+
+def build_extract():
+    @task
+    def extract():
+        return [0]
+
+    return extract()
+
+
+def build_collect(values):
+    @task
+    def collect(values):
+        return list(values)
+
+    return collect(values)
+
+
+def group_over_literal():
+    return build_group().expand(x=[1, 2, 3]), {"map_index": 1}
+
+
+def group_over_upstream():
+    return build_group().expand(x=build_extract()), {"upstream": {"extract": [10, 20, 30]}, "map_index": 2}
+
+
+def group_over_kwargs():
+    return build_group().expand_kwargs([{"x": 4}, {"x": 5}]), {"map_index": 1}
+
+
+def chain_in_literal_group():
+    return build_group(describe_after=True).expand(x=[1, 2, 3]), {
+        "upstream": {"group.double": [20, 40, 60]},
+        "map_index": 1,
+    }
+
+
+def chain_in_upstream_group():
+    return build_group(describe_after=True).expand(x=build_extract()), {
+        "upstream": {"extract": [10, 20, 30], "group.double": [20, 40, 60]},
+        "map_index": 1,
+    }
+
+
+def read_all_of_group_from_outside():
+    return build_collect(build_group().expand(x=[1, 2, 3])), {"upstream": {"group.double": [2, 4, 6]}}
+
+
+def read_empty_group_from_outside():
+    return build_collect(build_group().expand(x=[])), {"upstream": {"group.double": []}}
+
+
+def nested_groups():
+    @task
+    def cell(a, b, ti):
+        return [a, b, ti.map_index, ti.expanded_ti_count]
+
+    @task_group
+    def inner(a, b):
+        return cell(a, b)
+
+    @task_group
+    def outer(a):
+        return inner.partial(a=a).expand(b=["x", "y"])
+
+    return outer.expand(a=[1, 2, 3]), {"map_index": 3}
+
+
+def chain_in_nested_groups():
+    @task
+    def cell(a, b):
+        return f"{a}{b}"
+
+    @task
+    def describe(value):
+        return f"got {value}"
+
+    @task_group
+    def inner(a, b):
+        return describe(cell(a, b))
+
+    @task_group
+    def outer(a):
+        return inner.partial(a=a).expand(b=["x", "y"])
+
+    return outer.expand(a=[1, 2, 3]), {
+        "upstream": {"outer.inner.cell": ["1x", "2y", "3x", "1y", "2x", "3y"]},
+        "map_index": 3,
+    }
+
+
 def read_other_key_of_upstream():
     @task
     def push():
@@ -888,6 +1039,8 @@ def trigger_partitioned_asset():
 TRIGGERED = {
     read_triggered_data_interval,
     read_triggered_run_id_with_logical_date,
+    trigger_own_run_and_skip,
+    trigger_own_run_and_fail,
     trigger_cron_string,
     trigger_cron_with_interval,
     trigger_timedelta,
@@ -1018,6 +1171,19 @@ SCENARIOS = [
     defer_structured_kwargs,
     retry_named_slot,
     mark_external_task,
+    trigger_dag_run,
+    trigger_dag_run_and_wait_deferred,
+    trigger_own_run_and_skip,
+    trigger_own_run_and_fail,
+    group_over_literal,
+    group_over_upstream,
+    group_over_kwargs,
+    chain_in_literal_group,
+    chain_in_upstream_group,
+    read_all_of_group_from_outside,
+    read_empty_group_from_outside,
+    nested_groups,
+    chain_in_nested_groups,
     read_other_key_of_upstream,
     read_own_xcom_with_prior_dates,
     read_scheduled_run,
@@ -1100,11 +1266,17 @@ def run_in_memory(build, run_values: dict[str, Any] | None = None) -> dict[str, 
             )
             for event in result.outlet_events
         ),
+        "triggered_dag_runs": [
+            (run.dag_id, run.run_id, run.conf, run.logical_date) for run in result.triggered_dag_runs
+        ],
     }
 
 
 def create_server_run(build, dag_maker, session):
     """Create the real run of the scenario with its upstream values stored, and queue the task instance."""
+    if build in TRIGGERS_TARGET_DAG:
+        with dag_maker(TARGET_DAG_ID, serialized=True, schedule=None):
+            EmptyOperator(task_id="noop")
     dag_kwargs = DAG_KWARGS.get(build, {"schedule": None})
     with dag_maker("contract", params={"limit": 10}, serialized=True, **dag_kwargs):
         op, kwargs = build()
@@ -1141,13 +1313,22 @@ def create_server_run(build, dag_maker, session):
     dag_run = dag_maker.create_dagrun(logical_date=logical_date, conf=kwargs.get("conf"), **run_kwargs)
     tis = {(ti.task_id, ti.map_index): ti for ti in dag_run.get_task_instances(session=session)}
 
+    def get_ti(task_id: str, map_index: int):
+        if (task_id, map_index) not in tis:
+            # A task mapped over an upstream value is expanded once that value is stored, as the
+            # scheduler does.
+            session.flush()
+            expanded, _ = tis[task_id, -1].expand_mapped_task(session=session)
+            tis.update({(t.task_id, t.map_index): t for t in expanded})
+        return tis[task_id, map_index]
+
     def store_return_value(task_id: str, map_index: int, value: Any) -> None:
         # The task runner stores no XCom for a task that returned None.
         if value is None:
             return
         upstream_task = dag_maker.dag.task_dict[task_id]
         multiple_outputs = getattr(upstream_task, "multiple_outputs", False)
-        ti_id = tis[task_id, map_index].id
+        ti_id = get_ti(task_id, map_index).id
         if multiple_outputs and isinstance(value, dict):
             for key, item in value.items():
                 # The whole value replaces a "return_value" key, as the task runner writes it last.
@@ -1166,7 +1347,7 @@ def create_server_run(build, dag_maker, session):
         )
 
     for task_id, value in kwargs.get("upstream", {}).items():
-        if dag_maker.dag.task_dict[task_id].is_mapped:
+        if dag_maker.dag.task_dict[task_id].get_needs_expansion():
             for index, item in enumerate(value):
                 store_return_value(task_id, index, item)
         else:
@@ -1177,14 +1358,7 @@ def create_server_run(build, dag_maker, session):
         session.add(Variable(key=key, val=value))
     for conn_id, host in kwargs.get("connections", {}).items():
         session.add(Connection(conn_id=conn_id, conn_type="postgres", host=host))
-    map_index = kwargs.get("map_index", -1)
-    if (operator.task_id, map_index) not in tis:
-        # A task mapped over an upstream value is expanded once that value is stored, as the
-        # scheduler does.
-        session.flush()
-        expanded, _ = tis[operator.task_id, -1].expand_mapped_task(session=session)
-        tis.update({(t.task_id, t.map_index): t for t in expanded})
-    ti = tis[operator.task_id, map_index]
+    ti = get_ti(operator.task_id, kwargs.get("map_index", -1))
     ti.state = TaskInstanceState.QUEUED
     ti.try_number = kwargs.get("try_number", 1)
     session.commit()
@@ -1240,6 +1414,14 @@ def run_on_server(operator, dag_run, ti, session) -> dict[str, Any]:
                 )
             )
         ),
+        "triggered_dag_runs": [
+            (run.dag_id, run.run_id, run.conf, run.logical_date)
+            for run in session.scalars(
+                select(DagRunModel)
+                .where(DagRunModel.run_type == DagRunType.OPERATOR_TRIGGERED)
+                .order_by(DagRunModel.id)
+            )
+        ],
     }
 
 

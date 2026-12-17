@@ -585,6 +585,8 @@ def run_dag(dag_id: str, session) -> dict[str, dict[int, Outcome]]:
         with time_machine.travel(NOW, tick=False):
             dag_run.schedule_tis(ready, session=session)
         session.commit()
+        # schedule_tis sets the try number with a bulk update, so the loaded task instances still hold 0.
+        session.expire_all()
         order = {task_id: position for position, task_id in enumerate(TASK_IDS[dag_id])}
         scheduled = sorted(
             (ti for ti in dag_run.get_task_instances(session=session) if (ti.task_id, ti.map_index) in keys),

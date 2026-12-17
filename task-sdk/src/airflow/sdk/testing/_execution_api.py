@@ -37,6 +37,7 @@ from airflow.sdk.api.datamodels._generated import (
     DagRun,
     PrevSuccessfulDagRunResponse,
     TIRunContext,
+    TriggerDAGRunPayload,
 )
 from airflow.sdk.configuration import conf
 
@@ -73,6 +74,8 @@ ROUTES: dict[str, str] = {
     "PUT /store/ti/{task_instance_id}/{key:path}": "_set_task_state",
     "DELETE /store/ti/{task_instance_id}/{key:path}": "_delete_task_state",
     "DELETE /store/ti/{task_instance_id}": "_clear_task_state",
+    "POST /dag-runs/{dag_id}/{run_id}": "_trigger_dag_run",
+    "GET /task-instances/count": "_count_own_task_instances",
 }
 
 # The other routes of the real Execution API, with what a task that sends the request does, which
@@ -80,7 +83,6 @@ ROUTES: dict[str, str] = {
 REFUSED_ROUTES: dict[str, str] = {
     "PATCH /task-instances/{task_instance_id}/dag-run-note": "sets the note of its Dag run",
     "GET /task-instances/breadcrumbs": "reads the finished task instances of a Dag run",
-    "GET /task-instances/count": "counts task instances of a Dag",
     "GET /task-instances/states": "reads the states of task instances of a Dag",
     "GET /task-instances/previous/{dag_id}/{task_id}": "reads an earlier task instance of a task",
     "GET /task-reschedules/{task_instance_id}/start_date": "reads the start date of its first reschedule",
@@ -104,7 +106,6 @@ REFUSED_ROUTES: dict[str, str] = {
     "GET /dag-runs/{dag_id}/previous": "reads an earlier run of a Dag",
     "GET /dag-runs/{dag_id}/{run_id}": "reads a Dag run",
     "GET /dag-runs/{dag_id}/{run_id}/state": "reads the state of a Dag run",
-    "POST /dag-runs/{dag_id}/{run_id}": "triggers a Dag run",
     "POST /dag-runs/{dag_id}/{run_id}/clear": "clears a Dag run",
     "GET /dags/{dag_id}": "reads the details of a Dag",
     "GET /health": "checks the health of the API server",
@@ -127,6 +128,11 @@ REFUSED_ROUTES: dict[str, str] = {
 
 _READS_PREVIOUS_ITERATION = "reads the result of the previous iteration of a task loop"
 _READS_ANOTHER_RUN = "reads an XCom of another Dag run"
+_COUNTS_OTHER_TASK_INSTANCES = "counts task instances other than those of its own mapped task in this Dag run"
+_COUNTS_UNKNOWN_EXPANSION = (
+    "counts the instances of its own mapped task, and run_task cannot work out their number from the "
+    "values the test gives"
+)
 
 _DOT_SEGMENTS = {".": "%2E", "..": "%2E%2E"}
 
@@ -204,6 +210,8 @@ class InMemoryExecutionAPI:
         self.skipped_downstream: list[str | tuple[str, int]] = []
         self.rendered_fields: dict[str, Any] | None = None
         self.rendered_map_index: str | None = None
+        # dag_id, run_id and request body of each Dag run the task triggered.
+        self.triggered_dag_runs: list[tuple[str, str, TriggerDAGRunPayload]] = []
         self.unhandled: list[str] = []
         self.answered_routes: set[str] = set()
         self._routes = [
@@ -283,6 +291,27 @@ class InMemoryExecutionAPI:
             target = task if isinstance(task, str) else (task[0], task[1])
             if target not in self.skipped_downstream:
                 self.skipped_downstream.append(target)
+        return httpx2.Response(204)
+
+    def _count_own_task_instances(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+        """Answer the count the task runner asks for its own task, to read a task of its mapped task group."""
+        task_id, _ = self.task_coordinates
+        dag_run = self.run_context.dag_run
+        own = [("dag_id", dag_run.dag_id), ("run_ids", dag_run.run_id), ("task_ids", task_id)]
+        if sorted(request.url.params.multi_items()) != own or not self.mapped_tasks.get(task_id):
+            return self._refuse(request, _COUNTS_OTHER_TASK_INSTANCES)
+        if self.run_context.expanded_ti_count is None:
+            return self._refuse(request, _COUNTS_UNKNOWN_EXPANSION)
+        return httpx2.Response(200, json=self.run_context.expanded_ti_count)
+
+    def _trigger_dag_run(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+        target = (match["dag_id"], match["run_id"])
+        dag_run = self.run_context.dag_run
+        existing = {(dag_run.dag_id, dag_run.run_id), *(run[:2] for run in self.triggered_dag_runs)}
+        if target in existing:
+            message = f"A run already exists for Dag '{target[0]}' with run_id '{target[1]}'"
+            return httpx2.Response(409, json={"detail": {"reason": "already_exists", "message": message}})
+        self.triggered_dag_runs.append((*target, TriggerDAGRunPayload.model_validate_json(request.content)))
         return httpx2.Response(204)
 
     def _validate_assets(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:

@@ -56,9 +56,9 @@ with ``upstream``.
 What the test gives
 -------------------
 
-* ``upstream``: the return values of upstream tasks, by task id. For a mapped upstream task, give
-  a list with one return value per map index. For an upstream task with ``multiple_outputs``, give
-  its dict, and each key is stored too. A task can take the XCom of an upstream task in an
+* ``upstream``: the return values of upstream tasks, by task id. For a mapped upstream task, or one
+  in a mapped task group, give a list with one return value per map index. For an upstream task
+  with ``multiple_outputs``, give its dict, and each key is stored too. A task can take the XCom of an upstream task in an
   argument, in a template field, or in ``expand`` or ``partial``. Give a value for each such upstream
   task in ``upstream`` or ``upstream_xcoms``. If a value is missing, ``run_task`` raises
   ``ValueError`` before the task runs. For an upstream task that returned ``None``, give ``None``.
@@ -108,8 +108,9 @@ What the test can assert
 
 The returned ``TaskTestResult`` holds the state of this try, the return value, every XCom the task
 pushed, the exception object the task raised, the rendered template fields, the downstream tasks
-a branch asked to skip, the asset events the run records as ``AssetEventRecord`` objects, and the
-Variables after the run. Each ``AssetEventRecord`` holds the partition key of the event. That is
+a branch asked to skip, the asset events the run records as ``AssetEventRecord`` objects, the
+Dag runs the task asked Airflow to create as ``TriggeredDagRunRecord`` objects, and the Variables
+after the run. Each ``AssetEventRecord`` holds the partition key of the event. That is
 the key the task gave the event, or else the partition key of the run. For a deferred task the
 result holds the trigger and the method that resumes the task. ``run_task`` stops when the task
 defers. It does not run the trigger, and it cannot continue the task with the resume
@@ -129,6 +130,100 @@ puts back the ``SIGALRM`` handler and the timer that the test had, such as those
 ``pytest-timeout``. The timer keeps its deadline. If the deadline passed during the task, the
 alarm goes off when the task ends.
 
+A task that triggers a Dag run
+------------------------------
+
+A ``TriggerDagRunOperator`` task asks Airflow to create a run of a Dag. ``run_task`` does not
+create the run. It records the request in ``triggered_dag_runs`` of the result. Each
+``TriggeredDagRunRecord`` holds the Dag id, the run id, the logical date, the ``run_after`` date,
+the ``conf``, the reset flag and the note of the request. The result holds the records in every
+end state of the task.
+
+.. code-block:: python
+
+    from datetime import UTC, datetime
+
+    from airflow.providers.standard.operators.trigger_dagrun import TriggerDagRunOperator
+    from airflow.sdk import DAG
+    from airflow.sdk.testing import run_task
+
+
+    def test_trigger_load():
+        with DAG("extract"):
+            trigger = TriggerDagRunOperator(
+                task_id="trigger_load",
+                trigger_dag_id="load",
+                trigger_run_id="load_{{ ds }}",
+                conf={"day": "{{ ds }}"},
+            )
+
+        result = run_task(trigger, logical_date=datetime(2026, 3, 5, tzinfo=UTC))
+
+        [run] = result.triggered_dag_runs
+        assert (run.dag_id, run.run_id, run.conf) == ("load", "load_2026-03-05", {"day": "2026-03-05"})
+
+``run_task`` does not know the other Dags of the deployment or their earlier runs. A real server
+refuses the request when the Dag does not exist, has import errors or does not allow runs that a
+task triggers. It also refuses the request when the Dag rejects the run id, the logical date or the
+``conf``, or when a run with that run id exists from before. ``run_task`` records each request as
+if none of these cases holds.
+
+``run_task`` knows two kinds of runs that exist: the run of the task, and a run that the task
+triggered earlier in the same call. A request for such a run gets the answer of a real server. With
+``skip_when_already_exists=True`` the task then ends as skipped. Otherwise the task fails.
+
+A task with ``wait_for_completion=True`` reads the state of the run it triggered. ``run_task`` does
+not know that state, so it raises ``NotImplementedError``. With ``deferrable=True`` the task defers
+instead, and the result holds the trigger and the record. A task with ``reset_dag_run=True`` clears
+a run that exists. ``run_task`` raises ``NotImplementedError`` for that request too.
+
+A task in a mapped task group
+-----------------------------
+
+``run_task`` treats a task in a mapped task group as a mapped task. Give it a ``map_index`` from 0.
+The task gets the group arguments of that index. For an upstream task in a mapped task group, give a list
+with one return value per map index. A task of the same group reads the value of its own index. A
+task outside the group reads the whole list.
+
+.. code-block:: python
+
+    from airflow.sdk import DAG, task, task_group
+    from airflow.sdk.testing import run_task
+
+
+    def test_load_one_file():
+        with DAG("load") as dag:
+
+            @task
+            def download(path):
+                return f"/tmp/{path}"
+
+            @task
+            def load(local_path):
+                return f"loaded {local_path}"
+
+            @task_group
+            def per_file(path):
+                load(download(path))
+
+            per_file.expand(path=["a.csv", "b.csv", "c.csv"])
+
+        result = run_task(
+            dag.get_task("per_file.load"),
+            map_index=1,
+            upstream={"per_file.download": ["/tmp/a.csv", "/tmp/b.csv", "/tmp/c.csv"]},
+        )
+
+        assert result.return_value == "loaded /tmp/b.csv"
+
+``run_task`` works out the number of instances from the expand input of each mapped task group
+around the task. For nested mapped task groups, the number is the product of their lengths. A
+``map_index`` outside that number makes ``run_task`` raise ``ValueError``. To read a task of its own
+group, the task asks Airflow for the number of its own instances. ``run_task`` answers with the
+number it worked out. It can work out a length only from a literal list or from the return value of
+an upstream task. For a group that expands over another value, such as the result of ``map``,
+``zip`` or ``concat``, ``run_task`` raises ``NotImplementedError`` for that request.
+
 What a passing test does not prove
 ----------------------------------
 
@@ -147,14 +242,14 @@ Requests that are not supported
 A task talks to Airflow through the Execution API, and ``run_task`` answers those requests from
 memory. A task never gets a made-up answer. For a request that ``run_task`` does not support,
 ``run_task`` raises ``NotImplementedError``. The message first says what the task tried to do.
-Then the message names the request. For example, a ``TriggerDagRunOperator`` task gives this message:
+Then the message names the request. For example, an ``ExternalTaskSensor`` that counts the runs of
+another Dag gives this message:
 
 .. code-block:: text
 
-    run_task does not support a task that triggers a Dag run (Execution API request: POST /dag-runs/{dag_id}/{run_id})
+    run_task does not support a task that counts runs of a Dag (Execution API request: GET /dag-runs/count)
 
-Other examples are a task that asks a human for input, an ``ExternalTaskSensor`` that counts the
-runs of another Dag, and a task that reads the state of a Dag run.
+Other examples are a task that asks a human for input and a task that reads the state of a Dag run.
 
 ``run_task`` also raises ``NotImplementedError`` for a task that reads an XCom of another Dag
 run. Examples are ``ti.xcom_pull(dag_id=...)`` and ``ti.xcom_pull(run_id=...)``. ``ti.xcom_pull`` with
@@ -163,9 +258,11 @@ the values of every earlier run too, so ``run_task`` raises. With ``map_indexes`
 the value of this run if it has one, and ``run_task`` returns that value. If this run has no
 value, ``run_task`` raises.
 
-Four more cases are not supported, and ``run_task`` raises ``NotImplementedError`` for each:
+``run_task`` answers a request that counts task instances only when a task in a mapped task group
+counts its own instances. For any other count, ``run_task`` raises ``NotImplementedError``.
 
-* A task inside a mapped task group.
+Three more cases are not supported, and ``run_task`` raises ``NotImplementedError`` for each:
+
 * A task inside a task loop.
 * A task with an asset reference (``Asset.ref``) in its outlets.
 * A ``@task.stub`` task. A language SDK runs that task, not Python.
@@ -173,7 +270,7 @@ Four more cases are not supported, and ``run_task`` raises ``NotImplementedError
 ``run_task`` takes an operator, a mapped operator, or the result of calling a ``@task``
 function. For other objects it raises ``TypeError``. An ``@asset`` definition is such an object.
 
-The ``expanded_ti_count`` of a mapped task is set only when its length comes from a literal list
-or from ``upstream``.
+The ``expanded_ti_count`` of a mapped task, or of a task in a mapped task group, is set only when
+each length comes from a literal list or from ``upstream``.
 
 The arguments and the result fields are in the :ref:`API reference <sdk-testing-api>`.
