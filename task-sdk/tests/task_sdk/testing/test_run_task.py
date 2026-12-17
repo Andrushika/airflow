@@ -16,16 +16,20 @@
 # under the License.
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import json
 import os
 import re
 import signal
 import threading
+import time
 from datetime import UTC, datetime, timedelta, timezone
 from typing import ClassVar
 from unittest import mock
 
 import httpx2
+import pydantic
 import pytest
 import time_machine
 
@@ -43,6 +47,7 @@ from airflow.sdk import (
     Param,
     TaskInstanceState,
     Variable,
+    asset,
     get_current_context,
     task,
     task_group,
@@ -61,6 +66,14 @@ from airflow.sdk.exceptions import (
 )
 from airflow.sdk.execution_time.cache import SecretCache
 from airflow.sdk.log import mask_secret
+from airflow.sdk.serde import (
+    _get_patterns,
+    _get_regexp_patterns,
+    _match_glob,
+    _match_regexp,
+    deserialize,
+    serialize,
+)
 from airflow.sdk.testing import AssetEventRecord, run_task
 from airflow.sdk.testing._execution_api import REFUSED_ROUTES, InMemoryExecutionAPI
 
@@ -118,6 +131,29 @@ def async_task():
     return fetch(), {}
 
 
+def async_sdk_calls():
+    @task
+    def extract():
+        return 1
+
+    @task
+    async def read(ti, task_state_store):
+        await task_state_store.aset("step", 2)
+        return [
+            await Variable.aget("region", default="unset"),
+            (await Connection.async_get("warehouse")).host,
+            await ti.axcom_pull(task_ids="extract"),
+            await task_state_store.aget("step"),
+        ]
+
+    extract() >> (op := read())
+    return op, {
+        "upstream": {"extract": 10},
+        "variables": {"region": "eu"},
+        "connections": [Connection(conn_id="warehouse", conn_type="postgres", host="wh")],
+    }
+
+
 def triggering_asset_events():
     @task
     def read(triggering_asset_events, dag_run):
@@ -139,6 +175,7 @@ def triggering_asset_events():
         pytest.param(mapped_over_upstream, 40, id="mapped-over-upstream"),
         pytest.param(connection_fields, ["wh", "me", 5432, {"ssl": True}], id="connection-fields"),
         pytest.param(async_task, "async-ok", id="async-task"),
+        pytest.param(async_sdk_calls, ["eu", "wh", 10, 2], id="async-sdk-calls"),
         pytest.param(
             triggering_asset_events,
             ["asset_triggered", None, "asset_triggered", [{"rows": 1}, {"rows": 2}]],
@@ -264,17 +301,35 @@ def test_previous_success(kwargs, expected):
     assert run_task(op, **kwargs).return_value == expected
 
 
-def test_derived_xcom_arg_is_rejected():
-    with DAG("derived", schedule=None):
+def materialize():
+    return None
 
-        @task
-        def extract():
-            return [1]
 
-        derived = extract().map(str)
+def build_derived_xcom_arg():
+    @task
+    def extract():
+        return [1]
 
-    with pytest.raises(TypeError, match="not"):
-        run_task(derived)
+    return extract().map(str)
+
+
+@pytest.mark.parametrize(
+    ("build", "kind"),
+    [
+        pytest.param(build_derived_xcom_arg, "MapXComArg", id="derived-xcom-arg"),
+        pytest.param(lambda: asset(schedule=None)(materialize), "AssetDefinition", id="asset-definition"),
+    ],
+)
+def test_object_that_is_not_a_task_is_rejected(build, kind):
+    with DAG("not_a_task", schedule=None):
+        not_a_task = build()
+
+    with pytest.raises(TypeError) as rejected:
+        run_task(not_a_task)
+
+    assert str(rejected.value) == (
+        f"run_task takes an operator, a mapped operator or the result of calling a @task function, got {kind}"
+    )
 
 
 def test_result_names_the_task_instance():
@@ -345,10 +400,8 @@ def test_variables_and_connections_come_from_the_arguments_only():
         variables={"region": "from-test"},
         connections=[Connection(conn_id="warehouse", conn_type="postgres", host="test-host")],
     )
-    not_given = run_task(op)
 
     assert given.return_value == ["from-test", "test-host"]
-    assert not_given.state == TaskInstanceState.FAILED
 
 
 @pytest.mark.parametrize(
@@ -470,6 +523,14 @@ def read_region():
     return read()
 
 
+def read_region_or_default():
+    @task
+    def read():
+        return Variable.get("region", default="unset")
+
+    return read()
+
+
 def read_warehouse():
     @task
     def read():
@@ -478,51 +539,167 @@ def read_warehouse():
     return read()
 
 
+def read_region_and_warehouse_or_defaults():
+    @task
+    def read():
+        try:
+            return Connection.get("warehouse").host
+        except AirflowNotFoundException:
+            return Variable.get("region", default="unset")
+
+    return read()
+
+
 @pytest.mark.parametrize(
-    ("build", "environment", "error", "notes"),
+    ("build", "environment", "message"),
     [
         pytest.param(
             read_region,
             {"AIRFLOW_VAR_REGION": "from-env"},
-            AirflowRuntimeError,
-            [
-                "run_task reads Variables only from its variables argument, so it ignored the "
-                "environment variable AIRFLOW_VAR_REGION."
-            ],
-            id="variable-in-env",
+            "Task 'read' asked for a Variable or Connection that only the environment gives: "
+            'AIRFLOW_VAR_REGION. run_task ignores these environment variables. Pass variables={"region": <value>}.',
+            id="variable",
+        ),
+        pytest.param(
+            read_region_or_default,
+            {"AIRFLOW_VAR_REGION": "from-env"},
+            "Task 'read' asked for a Variable or Connection that only the environment gives: "
+            'AIRFLOW_VAR_REGION. run_task ignores these environment variables. Pass variables={"region": <value>}.',
+            id="variable-with-default",
         ),
         pytest.param(
             read_warehouse,
             {"AIRFLOW_CONN_WAREHOUSE": "postgres://env-host:5432/db"},
-            AirflowNotFoundException,
-            [
-                "run_task reads Connections only from its connections argument, so it ignored the "
-                "environment variable AIRFLOW_CONN_WAREHOUSE."
-            ],
-            id="connection-in-env",
+            "Task 'read' asked for a Variable or Connection that only the environment gives: "
+            "AIRFLOW_CONN_WAREHOUSE. run_task ignores these environment variables. "
+            'Pass connections=[Connection(conn_id="warehouse", ...)].',
+            id="connection",
         ),
         pytest.param(
-            read_region, {"AIRFLOW_VAR_OTHER": "from-env"}, AirflowRuntimeError, [], id="variable-not-in-env"
-        ),
-        pytest.param(
-            read_warehouse,
-            {"AIRFLOW_CONN_OTHER": "postgres://env-host:5432/db"},
-            AirflowNotFoundException,
-            [],
-            id="connection-not-in-env",
+            read_region_and_warehouse_or_defaults,
+            {"AIRFLOW_VAR_REGION": "from-env", "AIRFLOW_CONN_WAREHOUSE": "postgres://env-host:5432/db"},
+            "Task 'read' asked for a Variable or Connection that only the environment gives: "
+            "AIRFLOW_CONN_WAREHOUSE, AIRFLOW_VAR_REGION. run_task ignores these environment variables. "
+            'Pass variables={"region": <value>} and connections=[Connection(conn_id="warehouse", ...)].',
+            id="both-handled",
         ),
     ],
 )
-def test_missing_secret_names_the_environment_variable_it_ignored(build, environment, error, notes):
+def test_secret_only_the_environment_gives_is_refused(build, environment, message):
     with DAG("ignored_environment_variable", schedule=None):
         op = build()
 
-    with mock.patch.dict(os.environ, environment):
-        result = run_task(op)
+    with mock.patch.dict(os.environ, environment), pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+        run_task(op)
 
-    assert result.state == TaskInstanceState.FAILED
-    assert type(result.exception) is error
-    assert getattr(result.exception, "__notes__", []) == notes
+
+@pytest.mark.parametrize(
+    ("build", "environment", "expected"),
+    [
+        pytest.param(read_region_or_default, {"AIRFLOW_VAR_OTHER": "from-env"}, "unset", id="other-variable"),
+        pytest.param(
+            read_region_and_warehouse_or_defaults,
+            {"AIRFLOW_CONN_OTHER": "postgres://env-host:5432/db"},
+            "unset",
+            id="other-connection",
+        ),
+    ],
+)
+def test_environment_variable_of_another_secret_is_not_reported(build, environment, expected):
+    with DAG("other_environment_variable", schedule=None):
+        op = build()
+
+    with mock.patch.dict(os.environ, environment):
+        assert run_task(op).return_value == expected
+
+
+class Report(pydantic.BaseModel):
+    rows: int
+
+
+@dataclasses.dataclass
+class Metrics:
+    score: float
+
+
+class ReportOperator(BaseOperator):
+    deserialization_allowed_class_fields = ("output_type",)
+
+    def __init__(self, *, output_type, **kwargs):
+        super().__init__(**kwargs)
+        self.output_type = output_type
+
+    def execute(self, context):
+        return self.output_type(rows=3)
+
+
+@pytest.fixture
+def airflow_classes_only():
+    """Allow only the classes of Airflow, as the unit test config also allows those of this module."""
+    caches = (_get_patterns, _get_regexp_patterns, _match_glob, _match_regexp)
+    with conf_vars({("core", "allowed_deserialization_classes"): "airflow.*"}):
+        for cache in caches:
+            cache.cache_clear()
+        try:
+            yield
+        finally:
+            for cache in caches:
+                cache.cache_clear()
+
+
+def build_report_producer():
+    return ReportOperator(task_id="report", output_type=Report), {}
+
+
+def build_report_consumer():
+    @task
+    def count(report):
+        return report.rows
+
+    return count(ReportOperator(task_id="report", output_type=Report).output), {
+        "upstream": {"report": Report(rows=3)}
+    }
+
+
+@pytest.mark.parametrize(
+    ("build", "expected"),
+    [
+        pytest.param(build_report_producer, Report(rows=3), id="result"),
+        pytest.param(build_report_consumer, 3, id="pulled-in-the-task"),
+    ],
+)
+@pytest.mark.usefixtures("airflow_classes_only")
+def test_class_an_operator_declares_for_its_output_is_loaded(build, expected):
+    with DAG("declared_output", schedule=None):
+        op, kwargs = build()
+
+    result = run_task(op, **kwargs)
+
+    assert result.return_value == expected
+    with pytest.raises(ImportError, match="allow list"):
+        deserialize(serialize(Report(rows=3)))
+
+
+@pytest.mark.usefixtures("airflow_classes_only")
+def test_result_of_a_class_that_is_not_allowed_says_the_task_ran():
+    with DAG("not_allowed", schedule=None):
+
+        @task
+        def metric():
+            return Metrics(score=0.9)
+
+        op = metric()
+
+    with pytest.raises(ImportError) as raised:
+        run_task(op)
+
+    assert str(raised.value) == (
+        "Task 'metric' ended in state 'success'. run_task cannot read an XCom the task stored, and a "
+        "downstream task cannot either, unless [core] allowed_deserialization_classes names its class: "
+        f"{raised.value.__cause__}"
+    )
+    assert type(raised.value.__cause__) is ImportError
+    assert f"{__name__}.Metrics" in str(raised.value.__cause__)
 
 
 @mock.patch.dict(os.environ, {"AIRFLOW_CTX_DAG_ID": "set-before-the-call"})
@@ -545,6 +722,58 @@ def test_call_leaves_no_process_state():
     } == context_variables
     assert signal.getsignal(signal.SIGTERM) is handler
     assert threading.active_count() == threads
+
+
+TASK_SECONDS = 0.2
+
+
+def build_timed_sleeper():
+    @task(execution_timeout=timedelta(seconds=30))
+    def sleep():
+        time.sleep(TASK_SECONDS)
+
+    return sleep()
+
+
+@contextlib.contextmanager
+def caller_alarm(seconds):
+    """Set an alarm of the caller, as pytest-timeout does, and record when its handler runs."""
+    fired = []
+    timer = signal.getitimer(signal.ITIMER_REAL)
+    handler = signal.signal(signal.SIGALRM, lambda signum, frame: fired.append(signum))
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield fired
+    finally:
+        signal.signal(signal.SIGALRM, handler)
+        signal.setitimer(signal.ITIMER_REAL, *timer)
+
+
+def test_caller_alarm_keeps_its_handler_and_deadline():
+    with DAG("caller_alarm", schedule=None):
+        op = build_timed_sleeper()
+
+    with caller_alarm(60) as fired:
+        handler = signal.getsignal(signal.SIGALRM)
+        run_task(op)
+        remaining, _ = signal.getitimer(signal.ITIMER_REAL)
+        handler_after = signal.getsignal(signal.SIGALRM)
+
+    assert handler_after is handler
+    assert 0 < remaining <= 60 - TASK_SECONDS
+    assert fired == []
+
+
+def test_caller_alarm_due_during_the_task_fires_after_it():
+    with DAG("caller_alarm", schedule=None):
+        op = build_timed_sleeper()
+
+    with caller_alarm(TASK_SECONDS / 4) as fired:
+        result = run_task(op)
+        time.sleep(TASK_SECONDS / 20)
+
+    assert result.state == TaskInstanceState.SUCCESS
+    assert fired == [signal.SIGALRM]
 
 
 def test_call_outside_the_main_thread_is_rejected():
@@ -695,20 +924,104 @@ def test_upstream_with_multiple_outputs_gives_each_key():
     assert run_task(op, upstream={"stats": {"rows": 3}}).return_value == 3
 
 
-def test_xcom_of_another_dag_is_not_found():
+XCOM_ROUTE = "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}"
+
+
+@pytest.mark.parametrize(
+    ("pull", "upstream", "route"),
+    [
+        pytest.param(
+            lambda ti: ti.xcom_pull(task_ids="extract", dag_id="other"),
+            {"extract": 10},
+            f"{XCOM_ROUTE}/slice",
+            id="other-dag",
+        ),
+        pytest.param(
+            lambda ti: ti.xcom_pull(task_ids="extract", run_id="other"),
+            {"extract": 10},
+            f"{XCOM_ROUTE}/slice",
+            id="other-run",
+        ),
+        pytest.param(
+            lambda ti: ti.xcom_pull(task_ids="extract", map_indexes=-1, run_id="other"),
+            {"extract": 10},
+            XCOM_ROUTE,
+            id="other-run-one-value",
+        ),
+        pytest.param(
+            lambda ti: ti.xcom_pull(task_ids="extract", include_prior_dates=True),
+            {"extract": 10},
+            f"{XCOM_ROUTE}/slice",
+            id="every-prior-date",
+        ),
+        pytest.param(
+            lambda ti: ti.xcom_pull(task_ids="extract", map_indexes=-1, include_prior_dates=True),
+            {},
+            XCOM_ROUTE,
+            id="prior-date-not-in-this-run",
+        ),
+    ],
+)
+def test_xcom_of_another_run_is_refused(pull, upstream, route):
     with DAG("this_dag", schedule=None):
 
         @task
         def extract():
-            return [1]
+            return 1
 
         @task
         def read(ti):
-            return [ti.xcom_pull(task_ids="extract"), ti.xcom_pull(task_ids="extract", dag_id="other")]
+            return pull(ti)
 
         extract() >> (op := read())
 
-    assert run_task(op, upstream={"extract": [10]}).return_value == [[10], None]
+    with pytest.raises(NotImplementedError) as refused:
+        run_task(op, upstream=upstream)
+
+    assert str(refused.value) == (
+        f"run_task does not support a task that reads an XCom of another Dag run (Execution API request: {route})"
+    )
+
+
+def test_xcom_of_this_run_is_read_with_prior_dates():
+    with DAG("this_dag", schedule=None):
+
+        @task
+        def extract():
+            return 1
+
+        @task
+        def read(ti):
+            return ti.xcom_pull(task_ids="extract", map_indexes=-1, include_prior_dates=True)
+
+        extract() >> (op := read())
+
+    assert run_task(op, upstream={"extract": 10}).return_value == 10
+
+
+def test_recorded_event_has_its_partition_key():
+    regions, totals, untouched, moved = (
+        Asset(f"s3://bucket/{name}") for name in ("regions", "totals", "untouched", "moved")
+    )
+    with DAG("partitioned_events", schedule=None):
+
+        @task(outlets=[regions, totals, untouched, AssetAlias("mover")])
+        def publish(*, outlet_events):
+            outlet_events[regions].add_partitions(["us", "eu"])
+            outlet_events[totals].extra = {"rows": 3}
+            outlet_events[AssetAlias("mover")].add(moved)
+
+        op = publish()
+
+    result = run_task(op, partition_key="2026-03-05")
+
+    assert sorted((e.name, e.partition_key, e.source_alias_names) for e in result.outlet_events) == [
+        ("s3://bucket/moved", "2026-03-05", ("mover",)),
+        ("s3://bucket/regions", "eu", ()),
+        ("s3://bucket/regions", "us", ()),
+        ("s3://bucket/totals", "2026-03-05", ()),
+        ("s3://bucket/untouched", "2026-03-05", ()),
+    ]
 
 
 def test_declared_outlet_the_task_did_not_write_to_has_an_event():
@@ -779,6 +1092,13 @@ def build_with_asset_reference():
     return publish()
 
 
+def build_stub():
+    @task.stub(queue="java")
+    def run_in_java(): ...
+
+    return run_in_java()
+
+
 @pytest.mark.parametrize(
     ("build", "kwargs", "error", "message"),
     [
@@ -846,6 +1166,13 @@ def build_with_asset_reference():
         ),
         pytest.param(
             build_with_asset_reference, {}, NotImplementedError, "asset reference", id="asset-reference"
+        ),
+        pytest.param(
+            build_stub,
+            {},
+            NotImplementedError,
+            r"^run_task does not support a task that a language SDK runs \(@task\.stub\)$",
+            id="stub",
         ),
     ],
 )
@@ -966,6 +1293,45 @@ def build_reader_of_two():
 )
 def test_upstream_xcom_the_test_does_not_give_is_rejected(build, kwargs, message):
     with DAG("missing_upstream", schedule=None):
+        op = build()
+
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+        run_task(op, **kwargs)
+
+
+def build_mapped_over_nothing():
+    @task
+    def double(x):
+        return x * 2
+
+    return double.expand(x=[])
+
+
+@pytest.mark.parametrize(
+    ("build", "kwargs", "message"),
+    [
+        pytest.param(
+            build_mapped,
+            {"map_index": 2},
+            "'double' expands to 2 task instances, so it has no map_index 2",
+            id="literal",
+        ),
+        pytest.param(
+            build_mapped_over_upstream,
+            {"upstream": {"extract": [10, 20, 30]}, "map_index": 99},
+            "'double' expands to 3 task instances, so it has no map_index 99",
+            id="upstream",
+        ),
+        pytest.param(
+            build_mapped_over_nothing,
+            {"map_index": 0},
+            "'double' expands to 0 task instances, so it has no map_index 0",
+            id="empty",
+        ),
+    ],
+)
+def test_map_index_past_the_expansion_is_rejected(build, kwargs, message):
+    with DAG("map_index_past_the_end", schedule=None):
         op = build()
 
     with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):

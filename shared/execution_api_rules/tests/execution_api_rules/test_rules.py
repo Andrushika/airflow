@@ -68,10 +68,26 @@ def test_declared_asset_is_recorded_once_with_its_payloads():
     plan = plan_outlet_events(
         [Outlet("Asset", "orders", "s3://orders"), Outlet("Asset", "orders", "s3://orders")],
         [{"dest_asset_key": ORDERS, "extra": {"rows": 3}}],
+        run_partition_key=None,
     )
 
     assert plan.assets == [("orders", "s3://orders")]
     assert plan.payloads == {("orders", "s3://orders"): [({"rows": 3}, None)]}
+
+
+@pytest.mark.parametrize(
+    ("event", "partition_key"),
+    [
+        pytest.param({"dest_asset_key": ORDERS, "extra": {}, "partition_key": "us"}, "us", id="own"),
+        pytest.param({"dest_asset_key": ORDERS, "extra": {}}, "2026-03-05", id="run"),
+    ],
+)
+def test_event_without_a_partition_key_takes_that_of_the_run(event, partition_key):
+    plan = plan_outlet_events(
+        [Outlet("Asset", "orders", "s3://orders")], [event], run_partition_key="2026-03-05"
+    )
+
+    assert plan.payloads == {("orders", "s3://orders"): [({}, partition_key)]}
 
 
 def test_alias_events_are_grouped_and_undeclared_aliases_ignored():
@@ -82,6 +98,7 @@ def test_alias_events_are_grouped_and_undeclared_aliases_ignored():
             {"dest_asset_key": ORDERS, "extra": {"rows": 3}, "source_alias_name": "right"},
             {"dest_asset_key": ORDERS, "extra": {"rows": 3}, "source_alias_name": "undeclared"},
         ],
+        run_partition_key=None,
     )
 
     assert plan.from_aliases == {(("orders", "s3://orders"), "{}", '{"rows": 3}'): {"left", "right"}}

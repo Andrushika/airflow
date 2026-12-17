@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import atexit
 import contextlib
 import functools
@@ -2592,6 +2593,10 @@ class InProcessSupervisorComms:
 
         return responses.popleft() if responses else None
 
+    async def asend(self, msg: BaseModel) -> BaseModel | None:
+        """Send a request from async code, on a worker thread as a task's real comms do, so the event loop keeps running."""
+        return await asyncio.to_thread(self.send, msg)
+
 
 @attrs.define
 class TaskRunResult:
@@ -2606,13 +2611,17 @@ class TaskRunResult:
 @contextlib.contextmanager
 def _restore_task_runner_process_state() -> Generator[None, None, None]:
     """
-    Put back the SIGTERM handler and ``AIRFLOW_CTX_*`` variables the task runner sets for its process.
+    Put back the SIGTERM and SIGALRM handlers and ``AIRFLOW_CTX_*`` variables the task runner sets.
 
     A task runner process exits after one task; a task run in process must not leave them to the caller.
+    The ``execution_timeout`` of a task replaces the caller's timer, which then keeps its deadline.
     """
     from airflow.sdk.execution_time.context import ENV_VAR_FORMAT_PREFIX
 
     handler = signal.getsignal(signal.SIGTERM)
+    alarm_handler = signal.getsignal(signal.SIGALRM)
+    alarm_delay, alarm_interval = signal.getitimer(signal.ITIMER_REAL)
+    started = time.monotonic()
     context_vars = {key: value for key, value in os.environ.items() if key.startswith(ENV_VAR_FORMAT_PREFIX)}
     try:
         yield
@@ -2620,6 +2629,12 @@ def _restore_task_runner_process_state() -> Generator[None, None, None]:
         # Only the main thread may set a handler, and the task runner sets one only there.
         if signal.getsignal(signal.SIGTERM) is not handler:
             signal.signal(signal.SIGTERM, signal.SIG_DFL if handler is None else handler)
+        if signal.getsignal(signal.SIGALRM) is not alarm_handler:
+            signal.signal(signal.SIGALRM, signal.SIG_DFL if alarm_handler is None else alarm_handler)
+            if alarm_delay:
+                # A deadline that passed during the task fires now, as zero would cancel the timer.
+                remaining = max(alarm_delay - (time.monotonic() - started), 1e-6)
+                signal.setitimer(signal.ITIMER_REAL, remaining, alarm_interval)
         for key in [key for key in os.environ if key.startswith(ENV_VAR_FORMAT_PREFIX)]:
             del os.environ[key]
         os.environ.update(context_vars)
@@ -2641,6 +2656,26 @@ def _restore_param_values(task) -> Generator[None, None, None]:
     finally:
         for param, value in zip(params, values):
             param.value = value
+
+
+@contextlib.contextmanager
+def allow_declared_deserialization_classes(dag) -> Generator[None, None, None]:
+    """
+    Allow the classes that the operators of the Dag declare for deserialization, as task startup does.
+
+    The allow-list belongs to the process, and a task runner process exits after one task, so the classes
+    leave the list again when the block ends.
+    """
+    from airflow.sdk import serde
+    from airflow.sdk.execution_time.task_runner import _register_deserialization_allowed_classes
+
+    allowed = set(serde._extra_allowed)
+    _register_deserialization_allowed_classes(dag, structlog.get_logger(logger_name="task"))
+    added = serde._extra_allowed - allowed
+    try:
+        yield
+    finally:
+        serde._extra_allowed.difference_update(added)
 
 
 @attrs.define(kw_only=True)
@@ -2748,6 +2783,7 @@ class InProcessTestSupervisor(ActivitySubprocess):
         with (
             _restore_task_runner_process_state(),
             _restore_param_values(task),
+            allow_declared_deserialization_classes(task.dag),
             set_supervisor_comms(supervisor.comms),
         ):
             supervisor.ti = what  # type: ignore[assignment]

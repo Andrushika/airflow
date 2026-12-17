@@ -2686,10 +2686,14 @@ class TaskInstance(Base, LoggingMixin, BaseWorkload):
             SerializedAssetUriRef,
         )
 
+        dag_run_partition_key = ti.dag_run.partition_key
+        dag_run_partition_date = ti.dag_run.partition_date
         # The grouping is shared with the Task SDK's in-memory Execution API, so a test records the same
         # events. Alias-emitted events use the DagRun-level partition_key: per-emission partition keys do
         # not fan out through the alias path.
-        plan = execution_api_rules.plan_outlet_events(task_outlets, outlet_events)
+        plan = execution_api_rules.plan_outlet_events(
+            task_outlets, outlet_events, run_partition_key=dag_run_partition_key
+        )
         payloads_by_asset: dict[SerializedAssetUniqueKey, list[OutletEventPayload]] = {
             SerializedAssetUniqueKey(*key): [
                 OutletEventPayload(extra=extra, partition_key=partition_key)
@@ -2697,8 +2701,6 @@ class TaskInstance(Base, LoggingMixin, BaseWorkload):
             ]
             for key, payloads in plan.payloads.items()
         }
-        dag_run_partition_key = ti.dag_run.partition_key
-        dag_run_partition_date = ti.dag_run.partition_date
 
         callback_sink: list[Callable[[], None]] = []
         asset_keys = {SerializedAssetUniqueKey(*key) for key in plan.assets}
@@ -2737,9 +2739,7 @@ class TaskInstance(Base, LoggingMixin, BaseWorkload):
                 )
                 return
             for payload in payloads_for_asset:
-                effective_pk = (
-                    payload.partition_key if payload.partition_key is not None else dag_run_partition_key
-                )
+                effective_pk = payload.partition_key
                 # Carry partition_date only when the effective key matches the
                 # DagRun's — the run-level date refers to the run-level key and
                 # would mis-label an event emitted for a different partition.

@@ -2053,6 +2053,21 @@ class TestDag:
 
         assert dag.test().state == DagRunState.SUCCESS
 
+    def test_dag_test_async_task_reads_a_variable(self, testing_dag_bundle, session):
+        Variable.set(key="in_process_async_variable", value="v", session=session)
+        session.commit()
+        dag = DAG(dag_id="test_dag_test_async_variable", schedule=None, start_date=DEFAULT_DATE)
+
+        @task_decorator
+        async def read():
+            return await SdkVariable.aget("in_process_async_variable")
+
+        with dag:
+            read()
+        sync_dag_to_db(dag)
+
+        assert dag.test().state == DagRunState.SUCCESS
+
     @pytest.mark.parametrize("callback_error", [None, RuntimeError])
     def test_dag_test_retry_callback_keeps_attempt_live(self, testing_dag_bundle, callback_error):
         observed = []

@@ -81,9 +81,11 @@ class OutletEventPlan:
     """
     The asset events to record for a task that succeeded.
 
+    Every event is recorded with the partition key of the run, unless the task gave the event its own.
+
     :param assets: The declared assets, without duplicates, in the order the task declares them.
-    :param payloads: For each asset, the events the task wrote to it directly, as extra and partition key.
-        An asset with no payload gets one event with no extra.
+    :param payloads: For each asset, the events the task wrote to it directly, as extra and the partition
+        key to record. An asset with no payload gets one event with no extra.
     :param from_aliases: For each distinct asset, asset extra and event extra sent through a declared alias,
         the names of the aliases that sent it. The extras are JSON with sorted keys.
     """
@@ -94,7 +96,10 @@ class OutletEventPlan:
 
 
 def plan_outlet_events(
-    task_outlets: Iterable[Outlet], outlet_events: Iterable[Mapping[str, Any]]
+    task_outlets: Iterable[Outlet],
+    outlet_events: Iterable[Mapping[str, Any]],
+    *,
+    run_partition_key: str | None,
 ) -> OutletEventPlan:
     """
     Group the outlet events a task sent into the asset events to record.
@@ -117,7 +122,10 @@ def plan_outlet_events(
         if "source_alias_name" in event:
             continue
         key = (event["dest_asset_key"]["name"], event["dest_asset_key"]["uri"])
-        plan.payloads.setdefault(key, []).append((event["extra"], event.get("partition_key")))
+        partition_key = event.get("partition_key")
+        plan.payloads.setdefault(key, []).append(
+            (event["extra"], run_partition_key if partition_key is None else partition_key)
+        )
     aliases = {outlet.name for outlet in outlets if outlet.type == "AssetAlias" and outlet.name}
     for event in events:
         alias = event.get("source_alias_name")

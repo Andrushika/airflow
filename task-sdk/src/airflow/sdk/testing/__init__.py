@@ -60,6 +60,7 @@ from airflow.sdk.api.datamodels._generated import (
     TaskInstance,
     TaskInstanceState,
 )
+from airflow.sdk.bases.operator import BaseOperator
 from airflow.sdk.bases.xcom import XComCoordinate
 from airflow.sdk.configuration import clear_secrets_backends_cache
 from airflow.sdk.definitions._internal.expandinput import DictOfListsExpandInput
@@ -84,16 +85,15 @@ from airflow.sdk.definitions.timetables.trigger import (
     MultipleCronTriggerTimetable,
 )
 from airflow.sdk.definitions.xcom_arg import PlainXComArg, XComArg
-from airflow.sdk.exceptions import AirflowNotFoundException, AirflowRuntimeError, ErrorType
 from airflow.sdk.execution_time.cache import SecretCache
 from airflow.sdk.execution_time.comms import DeferTask, RescheduleTask, SucceedTask, XComResult
-from airflow.sdk.execution_time.supervisor import run_task_in_process
+from airflow.sdk.execution_time.supervisor import allow_declared_deserialization_classes, run_task_in_process
 from airflow.sdk.execution_time.xcom import XCom
 from airflow.sdk.serde import deserialize
 from airflow.sdk.testing._execution_api import InMemoryExecutionAPI
 
 if TYPE_CHECKING:
-    from airflow.sdk import DAG, Asset, BaseOperator, Connection
+    from airflow.sdk import DAG, Asset, Connection
 
 __all__ = ["AssetEventRecord", "TaskTestResult", "run_task"]
 
@@ -118,12 +118,14 @@ class AssetEventRecord:
     :param uri: The URI of the asset.
     :param extra: The ``extra`` of the event.
     :param source_alias_names: The asset aliases the task sent the event through, if any.
+    :param partition_key: The partition key of the event: the one the task gave it, else that of the run.
     """
 
     name: str
     uri: str
     extra: dict[str, Any]
     source_alias_names: tuple[str, ...] = ()
+    partition_key: str | None = None
 
 
 @attrs.define(frozen=True)
@@ -201,7 +203,9 @@ def run_task(
     Variables and Connections come from the arguments only: during the call the ``AIRFLOW_VAR_*`` and
     ``AIRFLOW_CONN_*`` environment variables are removed and a configured secrets backend is turned
     off, also for a process the task starts. A custom XCom backend that reads a Variable or Connection
-    as ``run_task`` stores the upstream values or loads the results, outside the task, finds none.
+    as ``run_task`` stores the upstream values or loads the results, outside the task, finds none. If
+    the task asks for a Variable or Connection that only such an environment variable holds,
+    ``run_task`` raises ``ValueError`` after the run.
 
     Call it from the main thread: the task runner installs a signal handler.
 
@@ -230,7 +234,8 @@ def run_task(
     :param previous_success: The latest earlier run of the Dag that succeeded, as its
         ``data_interval_start``, ``data_interval_end``, ``start_date`` and ``end_date``. If not given,
         there is no such run.
-    :param map_index: The map index of the task instance to run.
+    :param map_index: The map index of the task instance to run. When ``run_task`` knows the number of
+        instances, it must be below that number.
     :param try_number: The attempt to run, which decides between ``up_for_retry`` and ``failed``.
     :param triggering_asset_events: The ``extra`` of each asset event that triggered the run.
     :param run_type: The type of the run. If not given, it is ``asset_triggered`` when
@@ -244,14 +249,18 @@ def run_task(
         raise RuntimeError("run_task must be called from the main thread")
     if isinstance(task, PlainXComArg):
         operator = task.operator
-    elif isinstance(task, XComArg):
-        raise TypeError(f"Pass the operator or the result of calling a @task function, not {task!r}")
-    else:
+    elif isinstance(task, (BaseOperator, MappedOperator)):
         operator = task
+    else:
+        raise TypeError(
+            "run_task takes an operator, a mapped operator or the result of calling a @task function, "
+            f"got {type(task).__name__}"
+        )
     dag = operator.get_dag()
     if dag is None:
         raise ValueError(f"Task {operator.task_id!r} is not in a Dag. Create it inside `with DAG(...)`.")
     connections = list(connections)
+    expanded_ti_count = _count_mapped_instances(operator, upstream or {})
     _validate_conf_against_dag_params(dag, conf or {})
     _check_arguments(
         operator,
@@ -264,6 +273,7 @@ def run_task(
         triggering_asset_events=triggering_asset_events or {},
         map_index=map_index,
         try_number=try_number,
+        expanded_ti_count=expanded_ti_count,
     )
 
     now = timezone.utcnow()
@@ -324,7 +334,7 @@ def run_task(
         should_retry=try_number <= max_tries,
         mapped_tasks={task_id: _is_mapped(t) for task_id, t in dag.task_dict.items()},
         task_coordinates=(operator.task_id, map_index),
-        expanded_ti_count=_count_mapped_instances(operator, upstream or {}),
+        expanded_ti_count=expanded_ti_count,
     )
     api.variables.update(variables or {})
     api.previous_success = PrevSuccessfulDagRunResponse(
@@ -348,19 +358,27 @@ def run_task(
         with _restore_secrets_masker(), _isolate_secrets() as removed_environment_variables:
             _store_upstream_values(api, dag, dag_run.run_id, upstream or {}, upstream_xcoms or {})
             outcome = run_task_in_process(ti=ti, task=operator, client=api.build_client())
-            xcoms = {
-                key: XCom._load(XComResult(key=key, value=value))
-                for (*coordinate, key, index), value in api.xcoms.items()
-                if tuple(coordinate) == own and index == map_index
-            }
+            try:
+                # The classes a downstream task of the Dag can load the results with.
+                with allow_declared_deserialization_classes(dag):
+                    xcoms = {
+                        key: XCom._load(XComResult(key=key, value=value))
+                        for (*coordinate, key, index), value in api.xcoms.items()
+                        if tuple(coordinate) == own and index == map_index
+                    }
+            except ImportError as error:
+                raise ImportError(
+                    f"Task {operator.task_id!r} ended in state {TaskInstanceState(outcome.state).value!r}. "
+                    "run_task cannot read an XCom the task stored, and a downstream task cannot either, "
+                    f"unless [core] allowed_deserialization_classes names its class: {error}"
+                ) from error
     except Exception:
         # A refused request can make a later step fail. Name the request, which is the cause.
         api.raise_if_unhandled()
         raise
     api.raise_if_unhandled()
 
-    if outcome.error is not None:
-        _explain_ignored_environment_variables(outcome.error, api, removed_environment_variables)
+    _check_ignored_environment_variables(operator.task_id, api, removed_environment_variables, outcome.error)
     result = TaskTestResult(
         state=TaskInstanceState(outcome.state),
         task_id=operator.task_id,
@@ -375,7 +393,7 @@ def run_task(
         variables=dict(api.variables),
     )
     if isinstance(outcome.msg, SucceedTask):
-        return attrs.evolve(result, outlet_events=_get_recorded_outlet_events(outcome.msg))
+        return attrs.evolve(result, outlet_events=_get_recorded_outlet_events(outcome.msg, partition_key))
     if isinstance(outcome.msg, RescheduleTask):
         return attrs.evolve(result, reschedule_date=outcome.msg.reschedule_date)
     if isinstance(outcome.msg, DeferTask):
@@ -480,8 +498,11 @@ def _check_arguments(
     triggering_asset_events: Mapping[Asset, Sequence[Mapping[str, Any]]],
     map_index: int,
     try_number: int,
+    expanded_ti_count: int | None,
 ) -> None:
     """Reject arguments that describe a run Airflow cannot make, which would give a wrong result."""
+    if operator.is_stub:
+        raise NotImplementedError("run_task does not support a task that a language SDK runs (@task.stub)")
     if operator.get_closest_mapped_task_group() is not None:
         raise NotImplementedError("run_task does not support a task inside a mapped task group")
     if get_enclosing_loop(operator) is not None:
@@ -506,6 +527,11 @@ def _check_arguments(
                 f"{task_id!r} is mapped, so upstream takes a list of its return values, one per map "
                 f"index, got {type(value).__name__}"
             )
+    if expanded_ti_count is not None and map_index >= expanded_ti_count:
+        raise ValueError(
+            f"{operator.task_id!r} expands to {expanded_ti_count} task instances, so it has no "
+            f"map_index {map_index}"
+        )
     for task_id, key in upstream_xcoms:
         if task_id == operator.task_id:
             raise ValueError(f"upstream_xcoms names {task_id!r}, the task that runs")
@@ -562,43 +588,67 @@ def _get_multiple_output_keys(task: Any, value: Any) -> set[str]:
     return set()
 
 
-def _get_recorded_outlet_events(msg: SucceedTask) -> list[AssetEventRecord]:
+def _get_recorded_outlet_events(msg: SucceedTask, run_partition_key: str | None) -> list[AssetEventRecord]:
     """Return the asset events the server records for a task that succeeded, with the server's grouping."""
-    plan = plan_outlet_events(msg.task_outlets or [], msg.outlet_events or [])
+    plan = plan_outlet_events(
+        msg.task_outlets or [], msg.outlet_events or [], run_partition_key=run_partition_key
+    )
     recorded: list[AssetEventRecord] = []
     for name, uri in plan.assets:
-        payloads = plan.payloads.get((name, uri)) or [({}, None)]
-        recorded.extend(AssetEventRecord(name=name, uri=uri, extra=extra) for extra, _ in payloads)
+        payloads = plan.payloads.get((name, uri)) or [({}, run_partition_key)]
+        recorded.extend(
+            AssetEventRecord(name=name, uri=uri, extra=extra, partition_key=partition_key)
+            for extra, partition_key in payloads
+        )
     recorded.extend(
         AssetEventRecord(
-            name=name, uri=uri, extra=json.loads(extra), source_alias_names=tuple(sorted(aliases))
+            name=name,
+            uri=uri,
+            extra=json.loads(extra),
+            source_alias_names=tuple(sorted(aliases)),
+            partition_key=run_partition_key,
         )
         for ((name, uri), _, extra), aliases in plan.from_aliases.items()
     )
     return recorded
 
 
-def _explain_ignored_environment_variables(
-    error: BaseException, api: InMemoryExecutionAPI, removed: Set[str]
+def _check_ignored_environment_variables(
+    task_id: str, api: InMemoryExecutionAPI, removed: Set[str], error: BaseException | None
 ) -> None:
-    """Note the removed environment variables that held a Variable or Connection the task did not find."""
-    if isinstance(error, AirflowRuntimeError) and error.error.error == ErrorType.VARIABLE_NOT_FOUND:
-        prefix, keys, source = (
-            _VARIABLE_ENV_PREFIX,
-            api.not_found_variables,
-            "Variables only from its variables",
-        )
-    elif isinstance(error, AirflowNotFoundException):
-        prefix, keys, source = (
-            _CONNECTION_ENV_PREFIX,
-            api.not_found_connections,
-            "Connections only from its connections",
-        )
-    else:
+    """
+    Refuse a run in which the task asked for a Variable or Connection that only a removed variable gives.
+
+    The task can go on without the value, with a default, so the state of the run does not show the miss.
+    """
+    variables = sorted(
+        {key for key in api.not_found_variables if _VARIABLE_ENV_PREFIX + key.upper() in removed}
+    )
+    conn_ids = sorted(
+        {
+            conn_id
+            for conn_id in api.not_found_connections
+            if _CONNECTION_ENV_PREFIX + conn_id.upper() in removed
+        }
+    )
+    if not variables and not conn_ids:
         return
-    if names := sorted({f"{prefix}{key.upper()}" for key in keys} & removed):
-        noun = "environment variable" if len(names) == 1 else "environment variables"
-        error.add_note(f"run_task reads {source} argument, so it ignored the {noun} {', '.join(names)}.")
+    names = sorted(
+        [_VARIABLE_ENV_PREFIX + key.upper() for key in variables]
+        + [_CONNECTION_ENV_PREFIX + conn_id.upper() for conn_id in conn_ids]
+    )
+    arguments: list[str] = []
+    if variables:
+        arguments.append("variables={" + ", ".join(f'"{key}": <value>' for key in variables) + "}")
+    if conn_ids:
+        arguments.append(
+            "connections=[" + ", ".join(f'Connection(conn_id="{conn_id}", ...)' for conn_id in conn_ids) + "]"
+        )
+    raise ValueError(
+        f"Task {task_id!r} asked for a Variable or Connection that only the environment gives: "
+        f"{', '.join(names)}. run_task ignores these environment variables. "
+        f"Pass {' and '.join(arguments)}."
+    ) from error
 
 
 @contextlib.contextmanager

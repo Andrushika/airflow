@@ -126,6 +126,7 @@ REFUSED_ROUTES: dict[str, str] = {
 }
 
 _READS_PREVIOUS_ITERATION = "reads the result of the previous iteration of a task loop"
+_READS_ANOTHER_RUN = "reads an XCom of another Dag run"
 
 _DOT_SEGMENTS = {".": "%2E", "..": "%2E%2E"}
 
@@ -148,6 +149,10 @@ def _compile_path(template: str) -> re.Pattern[str]:
 
 def _reads_previous_iteration(request: httpx2.Request) -> bool:
     return request.url.params.get("previous_iteration", "").lower() == "true"
+
+
+def _includes_prior_dates(request: httpx2.Request) -> bool:
+    return request.url.params.get("include_prior_dates", "").lower() == "true"
 
 
 def _get_int(request: httpx2.Request, name: str) -> int | None:
@@ -298,9 +303,22 @@ class InMemoryExecutionAPI:
             -1 if map_index is None else map_index,
         )
 
-    def _get_xcom_slice(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+    def _refuse_read(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response | None:
+        """Refuse a read of XComs this server does not hold: those of another run or loop iteration."""
+        # This server has no loop, so it has no earlier iteration to read from.
         if _reads_previous_iteration(request):
             return self._refuse(request, _READS_PREVIOUS_ITERATION)
+        dag_run = self.run_context.dag_run
+        if (match["dag_id"], match["run_id"]) != (dag_run.dag_id, dag_run.run_id):
+            return self._refuse(request, _READS_ANOTHER_RUN)
+        return None
+
+    def _get_xcom_slice(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+        if (refused := self._refuse_read(match, request)) is not None:
+            return refused
+        # The server adds the values of every earlier run, also when this run has one.
+        if _includes_prior_dates(request):
+            return self._refuse(request, _READS_ANOTHER_RUN)
         selected = slice(_get_int(request, "start"), _get_int(request, "stop"), _get_int(request, "step"))
         return httpx2.Response(200, json=self._get_xcom_values(match)[selected])
 
@@ -308,8 +326,8 @@ class InMemoryExecutionAPI:
         # A key that ends in "/item/<text>" reaches this route on the server too, which rejects the offset.
         if not re.fullmatch(r"-?\d+", match["offset"]):
             return httpx2.Response(422, json={"detail": "offset is not an integer"})
-        if _reads_previous_iteration(request):
-            return self._refuse(request, _READS_PREVIOUS_ITERATION)
+        if (refused := self._refuse_read(match, request)) is not None:
+            return refused
         values = self._get_xcom_values(match)
         offset = int(match["offset"])
         if -len(values) <= offset < len(values):
@@ -317,18 +335,16 @@ class InMemoryExecutionAPI:
         return httpx2.Response(404, json=_NOT_FOUND)
 
     def _get_xcom(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
-        # This server has no loop, so it has no earlier iteration to read from.
-        if _reads_previous_iteration(request):
-            return self._refuse(request, _READS_PREVIOUS_ITERATION)
+        if (refused := self._refuse_read(match, request)) is not None:
+            return refused
         key = self._get_xcom_key(match, request)
         if key in self.xcoms:
             return httpx2.Response(200, json={"key": match["key"], "value": self.xcoms[key]})
+        # The server then answers with the value of the latest earlier run that has one.
+        if _includes_prior_dates(request):
+            return self._refuse(request, _READS_ANOTHER_RUN)
         params = request.url.params
-        if (
-            "map_index" not in params
-            and not params.get("include_prior_dates")
-            and self._get_xcom_values(match)
-        ):
+        if "map_index" not in params and self._get_xcom_values(match):
             # The server redirects a read of every instance of a mapped task to its slice.
             segment = quote(match["key"], safe="")
             location = f"{_DOT_SEGMENTS.get(segment, segment)}/slice"
@@ -338,8 +354,8 @@ class InMemoryExecutionAPI:
         return httpx2.Response(404, json=_NOT_FOUND)
 
     def _count_xcoms(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
-        if _reads_previous_iteration(request):
-            return self._refuse(request, _READS_PREVIOUS_ITERATION)
+        if (refused := self._refuse_read(match, request)) is not None:
+            return refused
         count = len(self._get_xcom_values(match))
         return httpx2.Response(200, headers={"Content-Range": f"map_indexes {count}"})
 

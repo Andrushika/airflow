@@ -122,6 +122,27 @@ def run_details():
     }
 
 
+def async_sdk_calls():
+    @task
+    def extract():
+        return None
+
+    @task
+    async def read(ti):
+        return [
+            await SDKVariable.aget("table"),
+            (await SDKConnection.async_get("warehouse")).host,
+            await ti.axcom_pull(task_ids="extract"),
+        ]
+
+    extract() >> (op := read())
+    return op, {
+        "upstream": {"extract": [10, 20]},
+        "variables": {"table": "orders"},
+        "connections": {"warehouse": "wh"},
+    }
+
+
 def upstream_argument():
     @task
     def extract():
@@ -729,6 +750,19 @@ def read_other_key_of_upstream():
     return op, {"upstream": {"push": "done"}, "upstream_xcoms": {("push", "report"): {"pages": 2}}}
 
 
+def read_own_xcom_with_prior_dates():
+    @task
+    def push():
+        return None
+
+    @task
+    def read(ti):
+        return ti.xcom_pull(task_ids="push", map_indexes=-1, include_prior_dates=True)
+
+    push() >> (op := read())
+    return op, {"upstream": {"push": "done"}}
+
+
 def read_scheduled_run():
     @task
     def read(dag_run):
@@ -756,6 +790,21 @@ def read_partition_key():
         return [dag_run.partition_key, partition_key]
 
     return read(), {"logical_date": None, "partition_key": "2026-03-05T00:00:00"}
+
+
+def emit_partitioned_asset_events():
+    regions, totals, untouched = (
+        Asset(f"s3://bucket/{name}") for name in ("partition-regions", "partition-totals", "partition-none")
+    )
+    alias = AssetAlias("partition-mover")
+
+    @task(outlets=[regions, totals, untouched, alias])
+    def publish(*, outlet_events):
+        outlet_events[regions].add_partitions(["us", "eu"])
+        outlet_events[totals].extra = {"rows": 3}
+        outlet_events[alias].add(Asset("s3://bucket/partition-moved"))
+
+    return publish(), {"logical_date": None, "partition_key": "2026-03-05T00:00:00"}
 
 
 def read_triggered_data_interval():
@@ -868,6 +917,7 @@ DAG_KWARGS: dict[Callable, dict[str, Any]] = {
     },
     latest_only_in_scheduled_run: {"schedule": CronTriggerTimetable("0 * * * *", timezone="UTC")},
     read_partition_key: {"schedule": CronPartitionTimetable("0 0 * * *", timezone="UTC")},
+    emit_partitioned_asset_events: {"schedule": CronPartitionTimetable("0 0 * * *", timezone="UTC")},
     cron_trigger_with_interval: {
         "schedule": CronTriggerTimetable("0 0 * * *", timezone="UTC", interval=timedelta(hours=6))
     },
@@ -913,6 +963,7 @@ SCENARIO_CONF: dict[Callable, dict[tuple[str, str], str]] = {
 
 SCENARIOS = [
     run_details,
+    async_sdk_calls,
     upstream_argument,
     upstream_returned_none,
     missing_connection,
@@ -968,9 +1019,11 @@ SCENARIOS = [
     retry_named_slot,
     mark_external_task,
     read_other_key_of_upstream,
+    read_own_xcom_with_prior_dates,
     read_scheduled_run,
     latest_only_in_scheduled_run,
     read_partition_key,
+    emit_partitioned_asset_events,
     fail_after_last_retry,
     retry_on_second_try,
     read_triggered_data_interval,
@@ -1038,7 +1091,13 @@ def run_in_memory(build, run_values: dict[str, Any] | None = None) -> dict[str, 
         "next": (result.next_method, result.next_kwargs),
         "reschedule_date": result.reschedule_date,
         "outlet_events": sorted(
-            (event.name, event.uri, json.dumps(event.extra, sort_keys=True), event.source_alias_names)
+            (
+                event.name,
+                event.uri,
+                json.dumps(event.extra, sort_keys=True),
+                event.source_alias_names,
+                event.partition_key,
+            )
             for event in result.outlet_events
         ),
     }
@@ -1173,6 +1232,7 @@ def run_on_server(operator, dag_run, ti, session) -> dict[str, Any]:
                 event.asset.uri,
                 json.dumps(event.extra, sort_keys=True),
                 tuple(sorted(alias.name for alias in event.source_aliases)),
+                event.partition_key,
             )
             for event in session.scalars(
                 select(AssetEvent).where(
@@ -1227,6 +1287,72 @@ def test_conf_the_params_refuse_is_refused_in_memory(conf_overrides_params, dag_
         run_task(op, conf=conf, logical_date=LOGICAL_DATE)
 
     assert (type(in_memory.value), str(in_memory.value)) == (type(server.value), str(server.value))
+
+
+def build_reader(pull):
+    @task
+    def push():
+        return None
+
+    @task
+    def read(ti):
+        return pull(ti)
+
+    push() >> (op := read())
+    return op
+
+
+XCOM_ROUTE = "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}"
+
+
+# The server answers each read from the earlier run, which run_task does not have.
+@pytest.mark.parametrize(
+    ("pull", "this_run", "server", "route"),
+    [
+        pytest.param(
+            lambda ti: ti.xcom_pull(task_ids="push", run_id="earlier"),
+            "this",
+            "earlier",
+            f"{XCOM_ROUTE}/slice",
+            id="other-run",
+        ),
+        pytest.param(
+            lambda ti: ti.xcom_pull(task_ids="push", include_prior_dates=True),
+            "this",
+            ["earlier", "this"],
+            f"{XCOM_ROUTE}/slice",
+            id="every-prior-date",
+        ),
+        pytest.param(
+            lambda ti: ti.xcom_pull(task_ids="push", map_indexes=-1, include_prior_dates=True),
+            None,
+            "earlier",
+            XCOM_ROUTE,
+            id="prior-date-not-in-this-run",
+        ),
+    ],
+)
+def test_read_of_another_run_is_refused_in_memory(pull, this_run, server, route, dag_maker, session):
+    with dag_maker("contract", serialized=True, schedule=None):
+        op = build_reader(pull)
+    earlier = dag_maker.create_dagrun(run_id="earlier", logical_date=LOGICAL_DATE - timedelta(days=1))
+    dag_run = dag_maker.create_dagrun(logical_date=LOGICAL_DATE)
+    for run, value in ((earlier, "earlier"), (dag_run, this_run)):
+        if value is not None:
+            ti_id = run.get_task_instance("push", session=session).id
+            session.add(XComModelV2(key=XCOM_RETURN_KEY, value=serialize(value), task_instance_id=ti_id))
+    ti = dag_run.get_task_instance("read", session=session)
+    ti.state = TaskInstanceState.QUEUED
+    session.commit()
+    with DAG("contract", schedule=None):
+        in_memory_op = build_reader(pull)
+
+    assert run_on_server(op.operator, dag_run, ti, session)["xcoms"] == {XCOM_RETURN_KEY: server}
+    with pytest.raises(NotImplementedError) as refused:
+        run_task(in_memory_op, upstream={"push": this_run}, logical_date=LOGICAL_DATE)
+    assert str(refused.value) == (
+        f"run_task does not support a task that reads an XCom of another Dag run (Execution API request: {route})"
+    )
 
 
 class RecordedAPI(InMemoryExecutionAPI):
