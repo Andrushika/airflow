@@ -70,10 +70,14 @@ What the test gives
 * ``conf``, ``map_index`` and ``try_number``: the run and the task instance. To test a retry, call
   ``run_task`` again with the next ``try_number``. Each call starts from nothing: the task state
   store and the XComs of an earlier try are not carried over.
-* ``logical_date``, ``data_interval`` and ``run_after``: the dates of the run. ``run_task`` does
-  not compute them from the Dag's schedule. For a Dag with no schedule, the data interval starts
-  and ends at the logical date. For a Dag with a schedule, give the data interval too, or
-  ``run_task`` raises ``ValueError``. ``run_after`` is now if not given.
+* ``logical_date``, ``data_interval`` and ``run_after``: the dates of the run. If the data interval
+  is not given, a manual run gets the interval Airflow gives a run triggered with that logical
+  date. ``run_task`` computes it with the rule it shares with airflow-core. This covers no
+  schedule, a cron string with the default config, a ``timedelta``, ``@once``, ``@continuous``,
+  assets, events and the trigger timetables. Give the data interval for a
+  ``CronDataIntervalTimetable`` (a cron string with ``[scheduler] create_cron_data_intervals``
+  on), for a custom timetable, and for a scheduled or backfill run of a Dag with a schedule.
+  Otherwise ``run_task`` raises ``ValueError``. ``run_after`` is now if not given.
 * ``previous_success``: the latest earlier run of the Dag that succeeded, for templates such as
   ``prev_data_interval_end_success``.
 * ``triggering_asset_events``: the asset events that triggered the run.

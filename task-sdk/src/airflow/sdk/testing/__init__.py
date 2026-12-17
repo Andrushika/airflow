@@ -43,6 +43,12 @@ from airflow.sdk._shared.execution_api_rules import (
     plan_outlet_events,
 )
 from airflow.sdk._shared.secrets_masker import SecretsMasker, _secrets_masker
+from airflow.sdk._shared.timetables import (
+    infer_events_interval,
+    infer_exact_interval,
+    infer_interval_ending_at,
+    pick_earliest_start,
+)
 from airflow.sdk.api.datamodels._generated import (
     AssetEventDagRunReference,
     AssetReferenceAssetEventDagRun,
@@ -61,7 +67,22 @@ from airflow.sdk.definitions._internal.loop import get_enclosing_loop
 from airflow.sdk.definitions._internal.types import NOTSET, ArgNotSet
 from airflow.sdk.definitions.asset import AssetRef
 from airflow.sdk.definitions.mappedoperator import MappedOperator
-from airflow.sdk.definitions.timetables.simple import NullTimetable
+from airflow.sdk.definitions.timetables.assets import (
+    AssetAndTimeSchedule,
+    AssetOrTimeSchedule,
+    AssetTriggeredTimetable,
+    PartitionedAssetTimetable,
+    PartitionedAtRuntime,
+)
+from airflow.sdk.definitions.timetables.events import EventsTimetable
+from airflow.sdk.definitions.timetables.interval import DeltaDataIntervalTimetable
+from airflow.sdk.definitions.timetables.simple import ContinuousTimetable, NullTimetable, OnceTimetable
+from airflow.sdk.definitions.timetables.trigger import (
+    CronPartitionTimetable,
+    CronTriggerTimetable,
+    DeltaTriggerTimetable,
+    MultipleCronTriggerTimetable,
+)
 from airflow.sdk.definitions.xcom_arg import PlainXComArg, XComArg
 from airflow.sdk.exceptions import AirflowNotFoundException, AirflowRuntimeError, ErrorType
 from airflow.sdk.execution_time.cache import SecretCache
@@ -199,9 +220,11 @@ def run_task(
     :param conf: The Dag run's ``conf``.
     :param logical_date: The run's logical date. ``None`` is a run without one. If not given, it is
         now, or ``None`` for a run that asset events triggered.
-    :param data_interval: The run's data interval. If not given, a Dag with no schedule gets an
-        interval that starts and ends at the logical date. For a Dag with a schedule, only
-        airflow-core computes the interval, so a run with a logical date needs it.
+    :param data_interval: The run's data interval. If not given, a manual run gets the interval
+        Airflow gives a run triggered with this logical date, by the rule ``run_task`` shares with
+        airflow-core. Give it for a ``CronDataIntervalTimetable``, a custom timetable, or a
+        scheduled or backfill run of a Dag with a schedule. Otherwise ``run_task`` raises
+        ``ValueError``.
     :param run_after: When the run is due. If not given, it is now. The run id is made from it.
     :param previous_success: The latest earlier run of the Dag that succeeded, as its
         ``data_interval_start``, ``data_interval_end``, ``start_date`` and ``end_date``. If not given,
@@ -270,12 +293,12 @@ def run_task(
     if dag_run_type == DagRunType.ASSET_TRIGGERED and not events:
         raise ValueError("An asset-triggered run needs triggering_asset_events")
     if logical_date is not None and data_interval is None:
-        if type(dag.timetable) is not NullTimetable:
+        if dag_run_type != DagRunType.MANUAL and type(dag.timetable) is not NullTimetable:
             raise ValueError(
-                f"Dag {dag.dag_id!r} has a schedule, and only airflow-core computes its data interval. "
-                "Pass data_interval=(start, end)."
+                f"Dag {dag.dag_id!r} has a schedule, and run_task works out the data interval of a "
+                f"manual run only, not of a {dag_run_type.value!r} run. Pass data_interval=(start, end)."
             )
-        data_interval = (logical_date, logical_date)
+        data_interval = _infer_manual_data_interval(dag.timetable, logical_date)
     interval_start, interval_end = (timezone.convert_to_utc(date) for date in data_interval or (None, None))
     run_after = now if run_after is None else timezone.convert_to_utc(run_after)
     dag_run = DagRun(
@@ -365,6 +388,44 @@ def run_task(
             next_kwargs=cast("dict[str, Any]", deserialize(outcome.msg.next_kwargs or {})),
         )
     return result
+
+
+def _infer_manual_data_interval(timetable: object, logical_date: datetime) -> tuple[datetime, datetime]:
+    """
+    Return the data interval airflow-core gives a run triggered with ``logical_date``.
+
+    Each timetable takes the shared rule its airflow-core class uses. The exact type picks it, as a
+    subclass can compute the interval in another way.
+    """
+    if type(timetable) in (
+        NullTimetable,
+        OnceTimetable,
+        ContinuousTimetable,
+        AssetTriggeredTimetable,
+        PartitionedAtRuntime,
+        PartitionedAssetTimetable,
+    ):
+        return infer_exact_interval(logical_date)
+    if (
+        type(timetable) is CronTriggerTimetable
+        or type(timetable) is DeltaTriggerTimetable
+        or type(timetable) is CronPartitionTimetable
+    ):
+        return infer_interval_ending_at(logical_date, timetable.interval)
+    if type(timetable) is DeltaDataIntervalTimetable:
+        return infer_interval_ending_at(logical_date, timetable.delta)
+    if type(timetable) is EventsTimetable:
+        return infer_events_interval(
+            logical_date, timetable.event_dates, restrict_to_events=timetable.restrict_to_events
+        )
+    if type(timetable) is AssetOrTimeSchedule or type(timetable) is AssetAndTimeSchedule:
+        return _infer_manual_data_interval(timetable.timetable, logical_date)
+    if type(timetable) is MultipleCronTriggerTimetable:
+        return pick_earliest_start(_infer_manual_data_interval(t, logical_date) for t in timetable.timetables)
+    raise ValueError(
+        f"run_task cannot work out the data interval of a {type(timetable).__name__}: only airflow-core "
+        "computes it. Pass data_interval=(start, end)."
+    )
 
 
 def _is_mapped(task: Any) -> bool:

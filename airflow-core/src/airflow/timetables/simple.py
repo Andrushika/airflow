@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, TypeAlias
 import attrs
 import structlog
 
+from airflow._shared.timetables import infer_exact_interval
 from airflow._shared.timezones import timezone
 from airflow.configuration import conf
 from airflow.exceptions import AirflowTimetableInvalid, InvalidPartitionKeyError
@@ -86,7 +87,7 @@ class _TrivialTimetable(Timetable):
         return hash(self.__class__.__name__)
 
     def infer_manual_data_interval(self, *, run_after: DateTime) -> DataInterval:
-        return DataInterval.exact(run_after)
+        return DataInterval(*infer_exact_interval(run_after))
 
 
 class NullTimetable(_TrivialTimetable):

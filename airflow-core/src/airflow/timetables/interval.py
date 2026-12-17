@@ -22,7 +22,8 @@ from typing import TYPE_CHECKING, Any
 from dateutil.relativedelta import relativedelta
 from pendulum import DateTime
 
-from airflow._shared.timezones.timezone import coerce_datetime, parse_timezone, utcnow
+from airflow._shared.timetables import infer_interval_ending_at
+from airflow._shared.timezones.timezone import coerce_datetime, convert_to_utc, parse_timezone, utcnow
 from airflow.timetables._cron import CronMixin
 from airflow.timetables._delta import DeltaMixin
 from airflow.timetables.base import DagRunInfo, DataInterval, Timetable
@@ -269,4 +270,5 @@ class DeltaDataIntervalTimetable(DeltaMixin, _DataIntervalTimetable):
         return max(new_start, earliest)
 
     def infer_manual_data_interval(self, run_after: DateTime) -> DataInterval:
-        return DataInterval(start=self._get_prev(run_after), end=run_after)
+        start, end = infer_interval_ending_at(run_after, self._delta)
+        return DataInterval(start=convert_to_utc(start), end=end)

@@ -1436,6 +1436,7 @@ dev = [
     "apache-airflow-shared-serialization",
     "apache-airflow-shared-state",
     "apache-airflow-shared-template-rendering",
+    "apache-airflow-shared-timetables",
     "apache-airflow-shared-timezones",
 ]
 
@@ -1645,6 +1646,7 @@ apache-airflow-shared-secrets-masker = false
 apache-airflow-shared-serialization = false
 apache-airflow-shared-state = false
 apache-airflow-shared-template-rendering = false
+apache-airflow-shared-timetables = false
 apache-airflow-shared-timezones = false
 apache-airflow-task-sdk = false
 apache-airflow-task-sdk-integration-tests = false
@@ -1850,6 +1852,7 @@ apache-airflow-shared-secrets-masker = false
 apache-airflow-shared-serialization = false
 apache-airflow-shared-state = false
 apache-airflow-shared-template-rendering = false
+apache-airflow-shared-timetables = false
 apache-airflow-shared-timezones = false
 apache-airflow-task-sdk = false
 apache-airflow-task-sdk-integration-tests = false
@@ -1903,6 +1906,7 @@ apache-airflow-shared-secrets-masker = { workspace = true }
 apache-airflow-shared-serialization = { workspace = true }
 apache-airflow-shared-state = { workspace = true }
 apache-airflow-shared-template-rendering = { workspace = true }
+apache-airflow-shared-timetables = { workspace = true }
 apache-airflow-shared-timezones = { workspace = true }
 # Automatically generated provider workspace items (update_airflow_pyproject_toml.py)
 apache-airflow-providers-airbyte = { workspace = true }
@@ -2052,6 +2056,7 @@ members = [
     "shared/serialization",
     "shared/state",
     "shared/template_rendering",
+    "shared/timetables",
     "shared/timezones",
     # Automatically generated provider workspace members (update_airflow_pyproject_toml.py)
     "providers/airbyte",

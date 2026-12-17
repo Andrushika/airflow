@@ -17,11 +17,11 @@
 from __future__ import annotations
 
 import contextlib
-import itertools
 from typing import TYPE_CHECKING, Any
 
 import pendulum
 
+from airflow._shared.timetables import infer_events_interval
 from airflow._shared.timezones import timezone
 from airflow.timetables.base import DagRunInfo, DataInterval, Timetable
 
@@ -110,17 +110,9 @@ class EventsTimetable(Timetable):
         return DagRunInfo.exact(next_event)
 
     def infer_manual_data_interval(self, *, run_after: DateTime) -> DataInterval:
-        # If Timetable not restricted to events, run for the time specified
-        if not self.restrict_to_events or not self.event_dates:
-            return DataInterval.exact(run_after)
-
-        # If restricted to events, run for the most recent past event
-        # or for the first event if all events are in the future
-        if run_after < self.event_dates[0]:
-            return DataInterval.exact(self.event_dates[0])
-        past_events = itertools.dropwhile(lambda when: when > run_after, self.event_dates[::-1])
-        most_recent_event = next(past_events)
-        return DataInterval.exact(most_recent_event)
+        return DataInterval(
+            *infer_events_interval(run_after, self.event_dates, restrict_to_events=self.restrict_to_events)
+        )
 
     def serialize(self) -> dict[str, Any]:
         return {

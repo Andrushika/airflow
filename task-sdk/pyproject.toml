@@ -152,6 +152,7 @@ path = "src/airflow/sdk/__init__.py"
 "../shared/providers_discovery/src/airflow_shared/providers_discovery" = "src/airflow/sdk/_shared/providers_discovery"
 "../shared/state/src/airflow_shared/state" = "src/airflow/sdk/_shared/state"
 "../shared/execution_api_rules/src/airflow_shared/execution_api_rules" = "src/airflow/sdk/_shared/execution_api_rules"
+"../shared/timetables/src/airflow_shared/timetables" = "src/airflow/sdk/_shared/timetables"
 "../shared/template_rendering/src/airflow_shared/template_rendering" = "src/airflow/sdk/_shared/template_rendering"
 
 [tool.hatch.build.targets.wheel]
@@ -250,6 +251,7 @@ apache-airflow-providers-common-sql = {workspace = true}
 apache-airflow-providers-standard = {workspace = true}
 apache-airflow-shared-state = {workspace = true}
 apache-airflow-shared-execution-api-rules = {workspace = true}
+apache-airflow-shared-timetables = {workspace = true}
 
 # To use:
 #
@@ -330,6 +332,7 @@ shared_distributions = [
     "apache-airflow-shared-serialization",
     "apache-airflow-shared-state",
     "apache-airflow-shared-execution-api-rules",
+    "apache-airflow-shared-timetables",
     "apache-airflow-shared-timezones",
     "apache-airflow-shared-observability",
     "apache-airflow-shared-plugins-manager",

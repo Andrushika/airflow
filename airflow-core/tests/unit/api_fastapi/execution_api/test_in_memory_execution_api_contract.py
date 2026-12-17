@@ -26,6 +26,7 @@ from typing import Any
 from unittest import mock
 
 import httpx2
+import pendulum
 import pytest
 import time_machine
 from fastapi.routing import APIRoute, iter_route_contexts
@@ -63,10 +64,19 @@ from airflow.sdk import (
     task,
 )
 from airflow.sdk.api.datamodels._generated import DagRun, DagRunState, DagRunType, TaskInstance as TIModel
+from airflow.sdk.definitions.timetables.assets import (
+    AssetAndTimeSchedule,
+    AssetOrTimeSchedule,
+    PartitionedAssetTimetable,
+    PartitionedAtRuntime,
+)
+from airflow.sdk.definitions.timetables.events import EventsTimetable
+from airflow.sdk.definitions.timetables.interval import DeltaDataIntervalTimetable
 from airflow.sdk.definitions.timetables.trigger import (
     CronPartitionTimetable,
     CronTriggerTimetable,
     DeltaTriggerTimetable,
+    MultipleCronTriggerTimetable,
 )
 from airflow.sdk.exceptions import AirflowSkipException, DownstreamTasksSkipped, ParamValidationError
 from airflow.sdk.execution_time.supervisor import run_task_in_process
@@ -750,9 +760,96 @@ def read_triggered_run_id_with_logical_date():
     return read(), {}
 
 
+def trigger_cron_string():
+    return task(read_data_interval)(), {}
+
+
+def trigger_cron_with_interval():
+    return task(read_data_interval)(), {}
+
+
+def trigger_timedelta():
+    return task(read_data_interval)(), {}
+
+
+def trigger_delta_with_interval():
+    return task(read_data_interval)(), {}
+
+
+def trigger_delta_data_interval():
+    return task(read_data_interval)(), {}
+
+
+def trigger_once():
+    return task(read_data_interval)(), {}
+
+
+def trigger_continuous():
+    return task(read_data_interval)(), {}
+
+
+def trigger_asset_schedule():
+    return task(read_data_interval)(), {}
+
+
+def trigger_events():
+    return task(read_data_interval)(), {}
+
+
+def trigger_events_restricted():
+    return task(read_data_interval)(), {}
+
+
+def trigger_asset_or_time():
+    return task(read_data_interval)(), {}
+
+
+def trigger_asset_and_time():
+    return task(read_data_interval)(), {}
+
+
+def trigger_multiple_crons():
+    return task(read_data_interval)(), {}
+
+
+def trigger_cron_partition():
+    return task(read_data_interval)(), {}
+
+
+def trigger_partitioned_at_runtime():
+    return task(read_data_interval)(), {}
+
+
+def trigger_partitioned_asset():
+    return task(read_data_interval)(), {}
+
+
 # Their server run is made as the REST API trigger route makes a manual run, due later than its logical
 # date, and run_task gets only that run's type and dates, so it works out the interval and run id itself.
-TRIGGERED = {read_triggered_data_interval, read_triggered_run_id_with_logical_date}
+TRIGGERED = {
+    read_triggered_data_interval,
+    read_triggered_run_id_with_logical_date,
+    trigger_cron_string,
+    trigger_cron_with_interval,
+    trigger_timedelta,
+    trigger_delta_with_interval,
+    trigger_delta_data_interval,
+    trigger_once,
+    trigger_continuous,
+    trigger_asset_schedule,
+    trigger_events,
+    trigger_events_restricted,
+    trigger_asset_or_time,
+    trigger_asset_and_time,
+    trigger_multiple_crons,
+    trigger_cron_partition,
+    trigger_partitioned_at_runtime,
+    trigger_partitioned_asset,
+}
+
+# The logical date is between the two events, so a run restricted to events gets the first one.
+EVENTS = [pendulum.datetime(2026, 3, 1, tz="UTC"), pendulum.datetime(2026, 3, 10, tz="UTC")]
+CRON_WITH_INTERVAL = CronTriggerTimetable("0 0 * * *", timezone="UTC", interval=timedelta(hours=6))
 
 
 DAG_KWARGS: dict[Callable, dict[str, Any]] = {
@@ -768,6 +865,39 @@ DAG_KWARGS: dict[Callable, dict[str, Any]] = {
     once: {"schedule": "@once"},
     continuous: {"schedule": "@continuous", "max_active_runs": 1},
     asset_schedule: {"schedule": [Asset("s3://bucket/in")]},
+    trigger_cron_string: {"schedule": "0 3 * * *"},
+    trigger_cron_with_interval: {"schedule": CRON_WITH_INTERVAL},
+    trigger_timedelta: {"schedule": timedelta(hours=1)},
+    trigger_delta_with_interval: {
+        "schedule": DeltaTriggerTimetable(timedelta(hours=1), interval=timedelta(minutes=30))
+    },
+    trigger_delta_data_interval: {"schedule": DeltaDataIntervalTimetable(timedelta(hours=1))},
+    trigger_once: {"schedule": "@once"},
+    trigger_continuous: {"schedule": "@continuous", "max_active_runs": 1},
+    trigger_asset_schedule: {"schedule": [Asset("s3://bucket/in")]},
+    trigger_events: {"schedule": EventsTimetable(EVENTS)},
+    trigger_events_restricted: {"schedule": EventsTimetable(EVENTS, restrict_to_events=True)},
+    trigger_asset_or_time: {
+        "schedule": AssetOrTimeSchedule(timetable=CRON_WITH_INTERVAL, assets=[Asset("s3://bucket/in")])
+    },
+    trigger_asset_and_time: {
+        "schedule": AssetAndTimeSchedule(timetable=CRON_WITH_INTERVAL, assets=[Asset("s3://bucket/in")])
+    },
+    trigger_multiple_crons: {
+        "schedule": MultipleCronTriggerTimetable(
+            "0 0 * * *", "0 12 * * *", timezone="UTC", interval=timedelta(hours=6)
+        )
+    },
+    trigger_cron_partition: {"schedule": CronPartitionTimetable("0 0 * * *", timezone="UTC")},
+    trigger_partitioned_at_runtime: {"schedule": PartitionedAtRuntime()},
+    trigger_partitioned_asset: {"schedule": PartitionedAssetTimetable(assets=Asset("s3://bucket/in"))},
+}
+
+# The default config, which the unit test config changes: a cron string or a timedelta makes a trigger
+# timetable.
+SCENARIO_CONF: dict[Callable, dict[tuple[str, str], str]] = {
+    trigger_cron_string: {("scheduler", "create_cron_data_intervals"): "False"},
+    trigger_timedelta: {("scheduler", "create_cron_data_intervals"): "False"},
 }
 
 
@@ -834,6 +964,22 @@ SCENARIOS = [
     retry_on_second_try,
     read_triggered_data_interval,
     read_triggered_run_id_with_logical_date,
+    trigger_cron_string,
+    trigger_cron_with_interval,
+    trigger_timedelta,
+    trigger_delta_with_interval,
+    trigger_delta_data_interval,
+    trigger_once,
+    trigger_continuous,
+    trigger_asset_schedule,
+    trigger_events,
+    trigger_events_restricted,
+    trigger_asset_or_time,
+    trigger_asset_and_time,
+    trigger_multiple_crons,
+    trigger_cron_partition,
+    trigger_partitioned_at_runtime,
+    trigger_partitioned_asset,
 ]
 
 
@@ -850,11 +996,11 @@ def get_run_values(dag_run) -> dict[str, Any]:
 
 
 def get_scenario_run_values(build, dag_run) -> dict[str, Any] | None:
-    if build in DAG_KWARGS:
-        # run_task does not compute the dates of a run from the schedule.
-        return get_run_values(dag_run)
     if build in TRIGGERED:
         return {key: value for key, value in get_run_values(dag_run).items() if key != "data_interval"}
+    if build in DAG_KWARGS:
+        # The schedule gives the run its dates, so run_task gets those of the server run.
+        return get_run_values(dag_run)
     return None
 
 
@@ -1038,8 +1184,9 @@ def _clean_db(session):
 
 @pytest.mark.parametrize("build", SCENARIOS, ids=lambda build: build.__name__)
 def test_in_memory_matches_server(build, dag_maker, session):
-    operator, dag_run, ti = create_server_run(build, dag_maker, session)
-    in_memory = run_in_memory(build, get_scenario_run_values(build, dag_run))
+    with conf_vars(SCENARIO_CONF.get(build, {})):
+        operator, dag_run, ti = create_server_run(build, dag_maker, session)
+        in_memory = run_in_memory(build, get_scenario_run_values(build, dag_run))
 
     server = run_on_server(operator, dag_run, ti, session)
 

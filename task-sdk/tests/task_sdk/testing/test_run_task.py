@@ -65,6 +65,7 @@ from airflow.sdk.testing._execution_api import InMemoryExecutionAPI
 from tests_common.test_utils.config import conf_vars
 
 LOGICAL_DATE = datetime(2026, 3, 5, tzinfo=UTC)
+NOW = datetime(2026, 3, 5, 8, 30, tzinfo=UTC)
 
 
 class WaitThenFinish(BaseOperator):
@@ -549,12 +550,49 @@ def test_data_interval(schedule, kwargs, expected):
     assert run_task(op, logical_date=LOGICAL_DATE, **kwargs).return_value == expected
 
 
-def test_data_interval_of_a_dag_with_a_schedule_is_required():
-    with DAG("data_interval", schedule=CronTriggerTimetable("0 0 * * *", timezone="UTC")):
+# The default config, which the unit test config changes.
+@conf_vars({("scheduler", "create_cron_data_intervals"): "False"})
+@time_machine.travel(NOW, tick=False)
+def test_manual_run_of_a_dag_with_a_schedule_gets_its_data_interval():
+    with DAG("data_interval", schedule="@daily"):
         op = task(read_data_interval)()
 
-    with pytest.raises(ValueError, match=r"Pass data_interval=\(start, end\)"):
-        run_task(op, logical_date=LOGICAL_DATE)
+    assert run_task(op).return_value == ["2026-03-05T08:30:00+00:00"] * 2
+
+
+class OwnCronTriggerTimetable(CronTriggerTimetable):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("schedule", "kwargs", "match"),
+    [
+        pytest.param(
+            CronDataIntervalTimetable("0 0 * * *", timezone="UTC"),
+            {},
+            r"interval of a CronDataIntervalTimetable: only airflow-core computes it\. Pass data_interval",
+            id="cron-data-interval",
+        ),
+        pytest.param(
+            OwnCronTriggerTimetable("0 0 * * *", timezone="UTC"),
+            {},
+            r"interval of a OwnCronTriggerTimetable: only airflow-core computes it\. Pass data_interval",
+            id="subclass",
+        ),
+        pytest.param(
+            CronTriggerTimetable("0 0 * * *", timezone="UTC"),
+            {"run_type": "scheduled"},
+            r"manual run only, not of a 'scheduled' run\. Pass data_interval",
+            id="scheduled-run",
+        ),
+    ],
+)
+def test_data_interval_run_task_cannot_work_out_is_required(schedule, kwargs, match):
+    with DAG("data_interval", schedule=schedule):
+        op = task(read_data_interval)()
+
+    with pytest.raises(ValueError, match=match):
+        run_task(op, logical_date=LOGICAL_DATE, **kwargs)
 
 
 def test_run_without_logical_date_has_no_data_interval():
@@ -1118,7 +1156,6 @@ def read_run(dag_run):
     ]
 
 
-NOW = datetime(2026, 3, 5, 8, 30, tzinfo=UTC)
 CRON_WITH_INTERVAL = CronTriggerTimetable("0 0 * * *", timezone="UTC", interval=timedelta(hours=6))
 
 
