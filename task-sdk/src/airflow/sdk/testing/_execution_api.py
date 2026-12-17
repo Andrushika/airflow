@@ -46,9 +46,9 @@ _XComKey = tuple[str, str, str, str, int]
 _NOT_FOUND = {"detail": {"reason": "not_found"}}
 
 # The routes of the real Execution API that this server answers, as "METHOD path", with the method
-# that answers each. It refuses every other route. airflow-core's contract test lists every real
-# route as answered or refused, and fails when the lists and this table disagree.
-# The first matching entry wins, so a literal path segment is listed before a parameter in its place.
+# that answers each. airflow-core's contract test fails when a real route is neither here nor in
+# REFUSED_ROUTES. The first matching entry of either table wins, so a literal path segment is listed
+# before a parameter in its place.
 ROUTES: dict[str, str] = {
     "PATCH /task-instances/{task_instance_id}/run": "_start_task_instance",
     "PATCH /task-instances/{task_instance_id}/state": "_accept",
@@ -75,6 +75,57 @@ ROUTES: dict[str, str] = {
     "DELETE /store/ti/{task_instance_id}": "_clear_task_state",
 }
 
+# The other routes of the real Execution API, with what a task that sends the request does, which
+# completes "run_task does not support a task that ...".
+REFUSED_ROUTES: dict[str, str] = {
+    "PATCH /task-instances/{task_instance_id}/dag-run-note": "sets the note of its Dag run",
+    "GET /task-instances/breadcrumbs": "reads the finished task instances of a Dag run",
+    "GET /task-instances/count": "counts task instances of a Dag",
+    "GET /task-instances/states": "reads the states of task instances of a Dag",
+    "GET /task-instances/previous/{dag_id}/{task_id}": "reads an earlier task instance of a task",
+    "GET /task-reschedules/{task_instance_id}/start_date": "reads the start date of its first reschedule",
+    "GET /store/asset/by-name/value": "reads a value from the state store of an asset",
+    "PUT /store/asset/by-name/value": "writes a value to the state store of an asset",
+    "DELETE /store/asset/by-name/value": "deletes a value from the state store of an asset",
+    "DELETE /store/asset/by-name/clear": "clears the state store of an asset",
+    "GET /store/asset/by-uri/value": "reads a value from the state store of an asset",
+    "PUT /store/asset/by-uri/value": "writes a value to the state store of an asset",
+    "DELETE /store/asset/by-uri/value": "deletes a value from the state store of an asset",
+    "DELETE /store/asset/by-uri/clear": "clears the state store of an asset",
+    "GET /asset-events/by-asset": "reads the events of an asset",
+    "GET /asset-events/by-asset-alias": "reads the events of an asset alias",
+    "GET /assets/by-alias": "reads the assets of an asset alias",
+    "GET /assets/by-name": "reads an asset by its name",
+    "GET /assets/by-uri": "reads an asset by its URI",
+    "GET /connection-tests/{connection_test_id}/connection": "reads the connection of a connection test",
+    "PATCH /connection-tests/{connection_test_id}": "reports the result of a connection test",
+    "GET /dag-runs/count": "counts runs of a Dag",
+    "GET /dag-runs/previous": "reads an earlier run of a Dag",
+    "GET /dag-runs/{dag_id}/previous": "reads an earlier run of a Dag",
+    "GET /dag-runs/{dag_id}/{run_id}": "reads a Dag run",
+    "GET /dag-runs/{dag_id}/{run_id}/state": "reads the state of a Dag run",
+    "POST /dag-runs/{dag_id}/{run_id}": "triggers a Dag run",
+    "POST /dag-runs/{dag_id}/{run_id}/clear": "clears a Dag run",
+    "GET /dags/{dag_id}": "reads the details of a Dag",
+    "GET /health": "checks the health of the API server",
+    "GET /health/ping": "checks the health of the API server",
+    "GET /hitlDetails/{task_instance_id}": "reads the response to a request for human input",
+    "PATCH /hitlDetails/{task_instance_id}": "records the response to a request for human input",
+    "POST /hitlDetails/{task_instance_id}": "asks a human for input",
+    "PATCH /callbacks/{callback_id}/run": "starts a callback that an executor runs",
+    "PATCH /callbacks/{callback_id}/state": "reports the end state of a callback that an executor runs",
+    "POST /jobs": "acts as a Dag processor",
+    "GET /jobs/{job_id}/bundles": "acts as a Dag processor",
+    "POST /jobs/{job_id}/bundles/{bundle_name:path}/inventory": "acts as a Dag processor",
+    "POST /jobs/{job_id}/complete": "acts as a Dag processor",
+    "POST /jobs/{job_id}/heartbeat": "acts as a Dag processor",
+    "POST /jobs/{job_id}/parse-results": "acts as a Dag processor",
+    "POST /jobs/{job_id}/parse-token": "acts as a Dag processor",
+    "POST /jobs/{job_id}/requested-work/{kind}/claim": "acts as a Dag processor",
+    "POST /jobs/{job_id}/requested-work/{kind}/{work_id}/ack": "acts as a Dag processor",
+}
+
+_READS_PREVIOUS_ITERATION = "reads the result of the previous iteration of a task loop"
 
 _DOT_SEGMENTS = {".": "%2E", "..": "%2E%2E"}
 
@@ -151,7 +202,7 @@ class InMemoryExecutionAPI:
         self.unhandled: list[str] = []
         self.answered_routes: set[str] = set()
         self._routes = [
-            (route, _compile_path(route.split(" ", 1)[1]), handler) for route, handler in ROUTES.items()
+            (route, _compile_path(route.split(" ", 1)[1])) for route in [*ROUTES, *REFUSED_ROUTES]
         ]
 
     def build_client(self) -> Client:
@@ -160,23 +211,33 @@ class InMemoryExecutionAPI:
         return client
 
     def __call__(self, request: httpx2.Request) -> httpx2.Response:
-        for route, pattern, handler in self._routes:
-            if route.startswith(f"{request.method} ") and (match := pattern.fullmatch(request.url.path)):
-                self.answered_routes.add(route)
-                return getattr(self, handler)(match, request)
-        return self._refuse(
-            request, f"{request.method} {request.url.path}", reason="not implemented in memory"
-        )
+        route, match = self._match_route(request)
+        if match is not None and route in ROUTES:
+            self.answered_routes.add(route)
+            return getattr(self, ROUTES[route])(match, request)
+        return self._refuse(request, REFUSED_ROUTES.get(route))
 
-    def _refuse(self, request: httpx2.Request, route: str | None, *, reason: str) -> httpx2.Response:
-        self.unhandled.append(f"{route or f'{request.method} {request.url.path}'} ({reason})")
-        return httpx2.Response(501, json={"detail": {"reason": reason, "route": route}})
+    def _match_route(self, request: httpx2.Request) -> tuple[str, re.Match[str] | None]:
+        """Return the first real route that matches the request, or the method and path if none does."""
+        for route, pattern in self._routes:
+            if route.startswith(f"{request.method} ") and (match := pattern.fullmatch(request.url.path)):
+                return route, match
+        return f"{request.method} {request.url.path}", None
+
+    def _refuse(self, request: httpx2.Request, task_action: str | None) -> httpx2.Response:
+        route, _ = self._match_route(request)
+        if task_action is None:
+            message = f"run_task does not support the Execution API request {route}"
+        else:
+            message = f"run_task does not support a task that {task_action} (Execution API request: {route})"
+        self.unhandled.append(message)
+        return httpx2.Response(
+            501, json={"detail": {"reason": "not implemented in memory", "message": message}}
+        )
 
     def raise_if_unhandled(self) -> None:
         if self.unhandled:
-            raise NotImplementedError(
-                f"The in-memory Execution API does not support: {sorted(set(self.unhandled))}"
-            )
+            raise NotImplementedError("\n".join(sorted(set(self.unhandled))))
 
     def _start_task_instance(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(200, content=self.run_context.model_dump_json())
@@ -239,7 +300,7 @@ class InMemoryExecutionAPI:
 
     def _get_xcom_slice(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
         if _reads_previous_iteration(request):
-            return self._refuse(request, None, reason="previous_iteration is not implemented in memory")
+            return self._refuse(request, _READS_PREVIOUS_ITERATION)
         selected = slice(_get_int(request, "start"), _get_int(request, "stop"), _get_int(request, "step"))
         return httpx2.Response(200, json=self._get_xcom_values(match)[selected])
 
@@ -248,7 +309,7 @@ class InMemoryExecutionAPI:
         if not re.fullmatch(r"-?\d+", match["offset"]):
             return httpx2.Response(422, json={"detail": "offset is not an integer"})
         if _reads_previous_iteration(request):
-            return self._refuse(request, None, reason="previous_iteration is not implemented in memory")
+            return self._refuse(request, _READS_PREVIOUS_ITERATION)
         values = self._get_xcom_values(match)
         offset = int(match["offset"])
         if -len(values) <= offset < len(values):
@@ -258,7 +319,7 @@ class InMemoryExecutionAPI:
     def _get_xcom(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
         # This server has no loop, so it has no earlier iteration to read from.
         if _reads_previous_iteration(request):
-            return self._refuse(request, None, reason="previous_iteration is not implemented in memory")
+            return self._refuse(request, _READS_PREVIOUS_ITERATION)
         key = self._get_xcom_key(match, request)
         if key in self.xcoms:
             return httpx2.Response(200, json={"key": match["key"], "value": self.xcoms[key]})
@@ -278,7 +339,7 @@ class InMemoryExecutionAPI:
 
     def _count_xcoms(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
         if _reads_previous_iteration(request):
-            return self._refuse(request, None, reason="previous_iteration is not implemented in memory")
+            return self._refuse(request, _READS_PREVIOUS_ITERATION)
         count = len(self._get_xcom_values(match))
         return httpx2.Response(200, headers={"Content-Range": f"map_indexes {count}"})
 

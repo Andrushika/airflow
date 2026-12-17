@@ -211,7 +211,8 @@ def run_task(
         must be in a Dag.
     :param upstream: Return values of upstream tasks, by task id. For a mapped upstream task, give a
         list with one return value per map index. For a task with ``multiple_outputs``, each key of
-        its dict is stored too.
+        its dict is stored too. Each task whose XCom the arguments of the task take must be here or
+        in ``upstream_xcoms``, also when its value is ``None``.
     :param upstream_xcoms: Other XComs of upstream tasks, as ``{(task_id, key): value}``. The task
         must not be mapped, and the key must not be ``return_value``: that is the value in
         ``upstream``.
@@ -520,6 +521,13 @@ def _check_arguments(
             raise ValueError(f"upstream_xcoms key {key!r} is reserved: {e.message}") from None
         if key in _get_multiple_output_keys(dag.task_dict[task_id], upstream.get(task_id)):
             raise ValueError(f"upstream already gives key {key!r} of {task_id!r} through multiple_outputs")
+    given = {*upstream, *(task_id for task_id, _ in upstream_xcoms)}
+    if not_given := sorted(_get_referenced_task_ids(operator) - given):
+        values = ", ".join(f'"{task_id}": <value>' for task_id in not_given)
+        raise ValueError(
+            f"Task {operator.task_id!r} takes XComs of {', '.join(map(repr, not_given))} as arguments, "
+            f"and the test does not give them. Pass upstream={{{values}}}, also when a value is None."
+        )
     if not_text := sorted(key for key, value in variables.items() if not isinstance(value, str)):
         raise TypeError(
             f"Variables hold text. Serialize the value of {not_text} first, as Variable.set does."
@@ -533,6 +541,18 @@ def _check_arguments(
         raise ValueError(f"previous_success takes {sorted(_PREVIOUS_SUCCESS_KEYS)}, got {unknown}")
     if no_events := [asset.name for asset, extras in triggering_asset_events.items() if not extras]:
         raise ValueError(f"triggering_asset_events has no event for {no_events}")
+
+
+def _get_referenced_task_ids(operator: BaseOperator | MappedOperator) -> set[str]:
+    """Return the tasks whose XComs the arguments of the task take, as the Dag sets them upstream of it."""
+    if isinstance(operator, MappedOperator):
+        arguments = [
+            operator._get_specified_expand_input(),
+            *(value for field, value in operator.partial_kwargs.items() if field in operator.template_fields),
+        ]
+    else:
+        arguments = [getattr(operator, field, None) for field in operator.template_fields]
+    return {task.task_id for argument in arguments for task, _ in XComArg.iter_xcom_references(argument)}
 
 
 def _get_multiple_output_keys(task: Any, value: Any) -> set[str]:
@@ -642,7 +662,10 @@ def _store_upstream_values(
         )
 
     def store_return_value(task_id: str, map_index: int, value: Any) -> None:
-        # As the task runner does: each key of a multiple_outputs dict first, then the whole value.
+        # As the task runner does: nothing for None, else each key of a multiple_outputs dict first,
+        # then the whole value.
+        if value is None:
+            return
         for key in _get_multiple_output_keys(dag.task_dict[task_id], value):
             store(task_id, map_index, key, value[key])
         store(task_id, map_index, XCom.XCOM_RETURN_KEY, value)

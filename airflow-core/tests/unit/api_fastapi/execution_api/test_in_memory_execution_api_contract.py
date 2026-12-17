@@ -19,13 +19,11 @@
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest import mock
 
-import httpx2
 import pendulum
 import pytest
 import time_machine
@@ -83,7 +81,7 @@ from airflow.sdk.execution_time.supervisor import run_task_in_process
 from airflow.sdk.execution_time.xcom import XCom
 from airflow.sdk.serde import deserialize, serialize
 from airflow.sdk.testing import run_task
-from airflow.sdk.testing._execution_api import ROUTES, InMemoryExecutionAPI
+from airflow.sdk.testing._execution_api import REFUSED_ROUTES, ROUTES, InMemoryExecutionAPI
 from airflow.utils.state import TaskInstanceState
 
 from tests_common.test_utils.config import conf_vars
@@ -134,6 +132,18 @@ def upstream_argument():
         return sum(values)
 
     return total(extract()), {"upstream": {"extract": [10, 20, 30]}}
+
+
+def upstream_returned_none():
+    @task
+    def extract():
+        return None
+
+    @task
+    def read(value, ti):
+        return [value, ti.xcom_pull(task_ids="extract", default="no xcom")]
+
+    return read(extract()), {"upstream": {"extract": None}}
 
 
 def missing_connection():
@@ -904,6 +914,7 @@ SCENARIO_CONF: dict[Callable, dict[tuple[str, str], str]] = {
 SCENARIOS = [
     run_details,
     upstream_argument,
+    upstream_returned_none,
     missing_connection,
     skip,
     failure,
@@ -1072,6 +1083,9 @@ def create_server_run(build, dag_maker, session):
     tis = {(ti.task_id, ti.map_index): ti for ti in dag_run.get_task_instances(session=session)}
 
     def store_return_value(task_id: str, map_index: int, value: Any) -> None:
+        # The task runner stores no XCom for a task that returned None.
+        if value is None:
+            return
         upstream_task = dag_maker.dag.task_dict[task_id]
         multiple_outputs = getattr(upstream_task, "multiple_outputs", False)
         ti_id = tis[task_id, map_index].id
@@ -1215,82 +1229,6 @@ def test_conf_the_params_refuse_is_refused_in_memory(conf_overrides_params, dag_
     assert (type(in_memory.value), str(in_memory.value)) == (type(server.value), str(server.value))
 
 
-EXPECTED_ANSWERED = {
-    "PATCH /task-instances/{task_instance_id}/run",
-    "PATCH /task-instances/{task_instance_id}/state",
-    "PUT /task-instances/{task_instance_id}/heartbeat",
-    "PUT /task-instances/{task_instance_id}/rtif",
-    "PATCH /task-instances/{task_instance_id}/rendered-map-index",
-    "PATCH /task-instances/{task_instance_id}/skip-downstream",
-    "GET /task-instances/{task_instance_id}/validate-inlets-and-outlets",
-    "GET /task-instances/{task_instance_id}/previous-successful-dagrun",
-    "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}/slice",
-    "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}/item/{offset}",
-    "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}",
-    "HEAD /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}",
-    "POST /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}",
-    "DELETE /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}",
-    "GET /connections/{connection_id:path}",
-    "GET /variables/keys",
-    "GET /variables/{variable_key:path}",
-    "PUT /variables/{variable_key:path}",
-    "DELETE /variables/{variable_key:path}",
-    "GET /store/ti/{task_instance_id}/{key:path}",
-    "PUT /store/ti/{task_instance_id}/{key:path}",
-    "DELETE /store/ti/{task_instance_id}/{key:path}",
-    "DELETE /store/ti/{task_instance_id}",
-}
-
-# Every other real route.
-REFUSED = {
-    "PATCH /task-instances/{task_instance_id}/dag-run-note",
-    "GET /task-instances/breadcrumbs",
-    "GET /task-instances/count",
-    "GET /task-instances/states",
-    "GET /task-instances/previous/{dag_id}/{task_id}",
-    "GET /task-reschedules/{task_instance_id}/start_date",
-    "GET /store/asset/by-name/value",
-    "PUT /store/asset/by-name/value",
-    "DELETE /store/asset/by-name/value",
-    "DELETE /store/asset/by-name/clear",
-    "GET /store/asset/by-uri/value",
-    "PUT /store/asset/by-uri/value",
-    "DELETE /store/asset/by-uri/value",
-    "DELETE /store/asset/by-uri/clear",
-    "GET /asset-events/by-asset",
-    "GET /asset-events/by-asset-alias",
-    "GET /assets/by-alias",
-    "GET /assets/by-name",
-    "GET /assets/by-uri",
-    "GET /connection-tests/{connection_test_id}/connection",
-    "PATCH /connection-tests/{connection_test_id}",
-    "GET /dag-runs/count",
-    "GET /dag-runs/previous",
-    "GET /dag-runs/{dag_id}/previous",
-    "GET /dag-runs/{dag_id}/{run_id}",
-    "GET /dag-runs/{dag_id}/{run_id}/state",
-    "POST /dag-runs/{dag_id}/{run_id}",
-    "POST /dag-runs/{dag_id}/{run_id}/clear",
-    "GET /dags/{dag_id}",
-    "GET /health",
-    "GET /health/ping",
-    "GET /hitlDetails/{task_instance_id}",
-    "PATCH /hitlDetails/{task_instance_id}",
-    "POST /hitlDetails/{task_instance_id}",
-    "PATCH /callbacks/{callback_id}/run",
-    "PATCH /callbacks/{callback_id}/state",
-    "POST /jobs",
-    "GET /jobs/{job_id}/bundles",
-    "POST /jobs/{job_id}/bundles/{bundle_name:path}/inventory",
-    "POST /jobs/{job_id}/complete",
-    "POST /jobs/{job_id}/heartbeat",
-    "POST /jobs/{job_id}/parse-results",
-    "POST /jobs/{job_id}/parse-token",
-    "POST /jobs/{job_id}/requested-work/{kind}/claim",
-    "POST /jobs/{job_id}/requested-work/{kind}/{work_id}/ack",
-}
-
-
 class RecordedAPI(InMemoryExecutionAPI):
     created: list[InMemoryExecutionAPI] = []
 
@@ -1326,9 +1264,8 @@ def get_real_routes() -> set[str]:
 
 
 def test_every_real_route_is_classified():
-    assert EXPECTED_ANSWERED.isdisjoint(REFUSED)
-    assert get_real_routes() == EXPECTED_ANSWERED | REFUSED
-    assert ROUTES.keys() == EXPECTED_ANSWERED
+    assert ROUTES.keys().isdisjoint(REFUSED_ROUTES)
+    assert get_real_routes() == ROUTES.keys() | REFUSED_ROUTES.keys()
 
 
 def build_api() -> InMemoryExecutionAPI:
@@ -1357,17 +1294,3 @@ def test_heartbeat_is_answered():
 
     assert api.answered_routes == NOT_REACHED_IN_PROCESS
     assert api.unhandled == []
-
-
-@pytest.mark.parametrize("route", [*sorted(REFUSED), "GET /unknown/{id}"])
-def test_refused_route_names_itself(route):
-    method, template = route.split(" ", 1)
-    api = build_api()
-    path = re.sub(r"\{[^}]+\}", "x", template)
-
-    response = api(httpx2.Request(method, f"http://in-memory.invalid.{path}"))
-
-    assert response.status_code == 501
-    name = f"{method} {path}"
-    assert response.json()["detail"]["route"] == name
-    assert api.unhandled == [f"{name} (not implemented in memory)"]

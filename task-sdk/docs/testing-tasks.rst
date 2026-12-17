@@ -58,7 +58,12 @@ What the test gives
 
 * ``upstream``: the return values of upstream tasks, by task id. For a mapped upstream task, give
   a list with one return value per map index. For an upstream task with ``multiple_outputs``, give
-  its dict, and each key is stored too.
+  its dict, and each key is stored too. A task can take the XCom of an upstream task in an
+  argument, in a template field, or in ``expand`` or ``partial``. Give a value for each such upstream
+  task in ``upstream`` or ``upstream_xcoms``. If a value is missing, ``run_task`` raises
+  ``ValueError`` before the task runs. For an upstream task that returned ``None``, give ``None``.
+  Then ``run_task`` stores no XCom for that task, as a Dag run does. ``run_task`` does not check
+  the XComs that the task pulls with ``ti.xcom_pull``.
 * ``upstream_xcoms``: XComs an upstream task pushed under another key than ``return_value``, as
   ``{(task_id, key): value}``. For example, ``{("extract", "row_count"): 3}`` answers
   ``ti.xcom_pull(task_ids="extract", key="row_count")``. The upstream task must not be mapped.
@@ -97,8 +102,9 @@ The returned ``TaskTestResult`` holds the state of this try, the return value, e
 pushed, the exception object the task raised, the rendered template fields, the downstream tasks
 a branch asked to skip, the asset events the run records as ``AssetEventRecord`` objects, and the
 Variables after the run. For a
-deferred task it holds the trigger and the method that resumes the task. For a
-sensor in reschedule mode it holds the time of the next poke.
+deferred task it holds the trigger and the method that resumes the task. ``run_task`` stops when
+the task defers. It does not run the trigger, and it cannot continue the task with the resume
+method. For a sensor in reschedule mode the result holds the time of the next poke.
 
 The task runs in the process of the test. So a callback such as ``on_failure_callback`` runs
 there too, ``caplog`` gets the log records of the task, and ``capsys`` gets what it prints.
@@ -119,9 +125,16 @@ Requests that are not supported
 -------------------------------
 
 A task talks to Airflow through the Execution API, and ``run_task`` answers those requests from
-memory. A request it does not support raises ``NotImplementedError`` that names the request.
-It never gets a made-up answer. Examples are a task that triggers another Dag, a task that waits
-for human input, and a task that reads the state of another Dag run.
+memory. A task never gets a made-up answer. For a request that ``run_task`` does not support,
+``run_task`` raises ``NotImplementedError``. The message first says what the task tried to do.
+Then the message names the request. For example, a ``TriggerDagRunOperator`` task gives this message:
+
+.. code-block:: text
+
+    run_task does not support a task that triggers a Dag run (Execution API request: POST /dag-runs/{dag_id}/{run_id})
+
+Other examples are a task that asks a human for input, an ``ExternalTaskSensor`` that counts the
+runs of another Dag, and a task that reads the state of a Dag run.
 
 Three more cases are not supported, and ``run_task`` raises ``NotImplementedError`` for each:
 

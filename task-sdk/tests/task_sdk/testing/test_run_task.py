@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import threading
 from datetime import UTC, datetime, timedelta, timezone
@@ -30,6 +31,7 @@ import time_machine
 
 from airflow.providers.standard.operators.bash import BashOperator
 from airflow.providers.standard.operators.trigger_dagrun import TriggerDagRunOperator
+from airflow.providers.standard.sensors.external_task import ExternalTaskSensor
 from airflow.providers.standard.sensors.python import PythonSensor
 from airflow.providers.standard.triggers.temporal import TimeDeltaTrigger
 from airflow.sdk import (
@@ -60,7 +62,7 @@ from airflow.sdk.exceptions import (
 from airflow.sdk.execution_time.cache import SecretCache
 from airflow.sdk.log import mask_secret
 from airflow.sdk.testing import AssetEventRecord, run_task
-from airflow.sdk.testing._execution_api import InMemoryExecutionAPI
+from airflow.sdk.testing._execution_api import REFUSED_ROUTES, InMemoryExecutionAPI
 
 from tests_common.test_utils.config import conf_vars
 
@@ -190,12 +192,53 @@ def test_outlet_events():
     ]
 
 
-def test_unsupported_request_raises():
+@pytest.mark.parametrize(
+    ("build", "message"),
+    [
+        pytest.param(
+            lambda: TriggerDagRunOperator(task_id="trigger", trigger_dag_id="other"),
+            "run_task does not support a task that triggers a Dag run "
+            "(Execution API request: POST /dag-runs/{dag_id}/{run_id})",
+            id="trigger-dag-run",
+        ),
+        pytest.param(
+            lambda: ExternalTaskSensor(task_id="wait", external_dag_id="other", poke_interval=1, timeout=2),
+            "run_task does not support a task that counts runs of a Dag "
+            "(Execution API request: GET /dag-runs/count)",
+            id="external-task-sensor",
+        ),
+    ],
+)
+def test_unsupported_request_says_what_the_task_did(build, message):
     with DAG("unsupported", schedule=None):
-        op = TriggerDagRunOperator(task_id="trigger", trigger_dag_id="other")
+        op = build()
 
-    with pytest.raises(NotImplementedError, match="POST /dag-runs/"):
-        run_task(op)
+    with pytest.raises(NotImplementedError) as refused:
+        run_task(op, logical_date=LOGICAL_DATE)
+
+    assert str(refused.value) == message
+
+
+@pytest.mark.parametrize("route", sorted(REFUSED_ROUTES))
+def test_refused_route_says_what_the_task_did(route):
+    method, template = route.split(" ", 1)
+    api = build_api()
+
+    response = api(httpx2.Request(method, f"http://in-memory.invalid.{re.sub(r'{[^}]+}', 'x', template)}"))
+
+    assert response.status_code == 501
+    assert api.unhandled == [
+        f"run_task does not support a task that {REFUSED_ROUTES[route]} (Execution API request: {route})"
+    ]
+
+
+def test_request_to_an_unknown_route_is_named():
+    api = build_api()
+
+    response = api(httpx2.Request("GET", "http://in-memory.invalid./unknown/x"))
+
+    assert response.status_code == 501
+    assert api.unhandled == ["run_task does not support the Execution API request GET /unknown/x"]
 
 
 @pytest.mark.parametrize(
@@ -814,6 +857,178 @@ def test_argument_that_cannot_describe_a_real_run_is_rejected(build, kwargs, err
         run_task(op, **kwargs)
 
 
+def build_argument_reader():
+    @task
+    def extract():
+        return [1]
+
+    @task
+    def report(rows):
+        return len(rows)
+
+    return report(extract())
+
+
+def build_template_field_reader():
+    @task
+    def extract():
+        return "hi"
+
+    return BashOperator(task_id="echo", bash_command=extract())
+
+
+def build_mapped_over_upstream():
+    @task
+    def extract():
+        return [1]
+
+    @task
+    def double(x):
+        return x * 2
+
+    return double.expand(x=extract())
+
+
+def build_partial_from_upstream():
+    @task
+    def extract():
+        return 1
+
+    @task
+    def add(x, y):
+        return x + y
+
+    return add.partial(y=extract()).expand(x=[1, 2])
+
+
+def build_reader_of_two():
+    @task
+    def first():
+        return 1
+
+    @task
+    def second():
+        return 2
+
+    @task
+    def combine(a, b):
+        return a + b
+
+    return combine(first(), second())
+
+
+@pytest.mark.parametrize(
+    ("build", "kwargs", "message"),
+    [
+        pytest.param(
+            build_argument_reader,
+            {},
+            "Task 'report' takes XComs of 'extract' as arguments, and the test does not give them. "
+            'Pass upstream={"extract": <value>}, also when a value is None.',
+            id="argument",
+        ),
+        pytest.param(
+            build_template_field_reader,
+            {},
+            "Task 'echo' takes XComs of 'extract' as arguments, and the test does not give them. "
+            'Pass upstream={"extract": <value>}, also when a value is None.',
+            id="template-field",
+        ),
+        pytest.param(
+            build_mapped_over_upstream,
+            {"map_index": 0},
+            "Task 'double' takes XComs of 'extract' as arguments, and the test does not give them. "
+            'Pass upstream={"extract": <value>}, also when a value is None.',
+            id="expand",
+        ),
+        pytest.param(
+            build_partial_from_upstream,
+            {"map_index": 0},
+            "Task 'add' takes XComs of 'extract' as arguments, and the test does not give them. "
+            'Pass upstream={"extract": <value>}, also when a value is None.',
+            id="partial",
+        ),
+        pytest.param(
+            build_reader_of_two,
+            {"upstream_xcoms": {("first", "note"): "x"}},
+            "Task 'combine' takes XComs of 'second' as arguments, and the test does not give them. "
+            'Pass upstream={"second": <value>}, also when a value is None.',
+            id="one-of-two",
+        ),
+        pytest.param(
+            build_reader_of_two,
+            {},
+            "Task 'combine' takes XComs of 'first', 'second' as arguments, and the test does not give "
+            'them. Pass upstream={"first": <value>, "second": <value>}, also when a value is None.',
+            id="two",
+        ),
+    ],
+)
+def test_upstream_xcom_the_test_does_not_give_is_rejected(build, kwargs, message):
+    with DAG("missing_upstream", schedule=None):
+        op = build()
+
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+        run_task(op, **kwargs)
+
+
+def build_ordering_only():
+    @task
+    def extract():
+        return [1]
+
+    @task
+    def read():
+        return "ran"
+
+    extract() >> (op := read())
+    return op
+
+
+def build_reader_of_another_key():
+    @task
+    def push():
+        return None
+
+    @task
+    def read(report):
+        return report
+
+    return read(push()["report"])
+
+
+def build_reader_of_none():
+    @task
+    def extract():
+        return None
+
+    @task
+    def read(value, ti):
+        return [value, ti.xcom_pull(task_ids="extract", default="no xcom")]
+
+    return read(extract())
+
+
+@pytest.mark.parametrize(
+    ("build", "kwargs", "expected"),
+    [
+        pytest.param(build_ordering_only, {}, "ran", id="ordering-only"),
+        pytest.param(
+            build_reader_of_another_key,
+            {"upstream_xcoms": {("push", "report"): {"pages": 2}}},
+            {"pages": 2},
+            id="upstream-xcoms",
+        ),
+        pytest.param(build_reader_of_none, {"upstream": {"extract": None}}, [None, "no xcom"], id="none"),
+    ],
+)
+def test_upstream_xcom_the_test_gives_or_the_task_does_not_take(build, kwargs, expected):
+    with DAG("given_upstream", schedule=None):
+        op = build()
+
+    assert run_task(op, **kwargs).return_value == expected
+
+
 def test_upstream_dict_without_multiple_outputs_stays_one_value():
     with DAG("one_value", schedule=None):
 
@@ -898,7 +1113,14 @@ def build_api() -> InMemoryExecutionAPI:
         pytest.param(
             "/xcoms/d/r/t/k?previous_iteration=true",
             501,
-            {"detail": {"reason": "previous_iteration is not implemented in memory", "route": None}},
+            {
+                "detail": {
+                    "reason": "not implemented in memory",
+                    "message": "run_task does not support a task that reads the result of the previous "
+                    "iteration of a task loop "
+                    "(Execution API request: GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path})",
+                }
+            },
             id="previous-iteration",
         ),
         pytest.param(
@@ -961,19 +1183,36 @@ def test_dates_in_another_zone_reach_the_task_in_utc():
 
 
 @pytest.mark.parametrize(
-    "path",
-    ["/xcoms/d/r/t/k", "/xcoms/d/r/t/k/slice", "/xcoms/d/r/t/k/item/0"],
-    ids=["count", "slice", "item"],
+    ("method", "path", "route"),
+    [
+        pytest.param(
+            "HEAD", "/xcoms/d/r/t/k", "HEAD /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}", id="count"
+        ),
+        pytest.param(
+            "GET",
+            "/xcoms/d/r/t/k/slice",
+            "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}/slice",
+            id="slice",
+        ),
+        pytest.param(
+            "GET",
+            "/xcoms/d/r/t/k/item/0",
+            "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}/item/{offset}",
+            id="item",
+        ),
+    ],
 )
-def test_read_of_an_earlier_iteration_is_refused(path):
+def test_read_of_an_earlier_iteration_is_refused(method, path, route):
     api = build_api()
     api.xcoms["d", "r", "t", "k", 0] = 1
-    method = "HEAD" if path == "/xcoms/d/r/t/k" else "GET"
 
     response = api(httpx2.Request(method, f"http://in-memory.invalid.{path}?previous_iteration=true"))
 
     assert response.status_code == 501
-    assert api.unhandled
+    assert api.unhandled == [
+        "run_task does not support a task that reads the result of the previous iteration of a task loop "
+        f"(Execution API request: {route})"
+    ]
 
 
 def test_conf_of_one_call_does_not_reach_the_next():
