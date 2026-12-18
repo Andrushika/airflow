@@ -1437,7 +1437,7 @@ class WatchedSubprocess:
         Service subprocess events by processing socket activity and checking for process exit.
 
         This method:
-        - Waits for activity on the registered file objects (via `self.selector.select`).
+        - Waits for socket activity or process exit within the same time budget.
         - Processes any events triggered on these file objects.
         - Checks if the subprocess has exited during the wait.
 
@@ -1448,6 +1448,13 @@ class WatchedSubprocess:
         """
         # Ensure minimum timeout to prevent CPU spike with tight loop when timeout is 0 or negative
         timeout = max(0.01, max_wait_time)
+        # A sidecar can still have sockets on the shared selector after task EOF.
+        # If another caller reaped the child, psutil caches None and repeated waits would spin.
+        if self._process_exit_monotonic is None and not self.selector.get_map():
+            return self._check_subprocess_exit(
+                timeout=timeout, raise_on_timeout=raise_on_timeout, expect_signal=expect_signal
+            )
+
         events = self.selector.select(timeout=timeout)
         for key, _ in events:
             # Retrieve the handler responsible for processing this file object (e.g., stdout, stderr)
@@ -1478,14 +1485,14 @@ class WatchedSubprocess:
         return self._check_subprocess_exit(raise_on_timeout=raise_on_timeout, expect_signal=expect_signal)
 
     def _check_subprocess_exit(
-        self, raise_on_timeout: bool = False, expect_signal: None | int = None
+        self, raise_on_timeout: bool = False, expect_signal: None | int = None, *, timeout: float = 0
     ) -> int | None:
-        """Check if the subprocess has exited."""
+        """Wait up to ``timeout`` seconds for exit, polling by default."""
         if self._exit_code is not None:
             return self._exit_code
 
         try:
-            self._exit_code = self._process.wait(timeout=0)
+            self._exit_code = self._process.wait(timeout=timeout)
         except self._process.TimeoutExpired:
             if raise_on_timeout:
                 raise
@@ -2668,7 +2675,7 @@ class InProcessTestSupervisor(ActivitySubprocess):
             return super().request(*args, **kwargs)
 
     def _check_subprocess_exit(
-        self, raise_on_timeout: bool = False, expect_signal: None | int = None
+        self, raise_on_timeout: bool = False, expect_signal: None | int = None, *, timeout: float = 0
     ) -> int | None:
         # InProcessSupervisor has no subprocess, so we don't need to poll anything. This is called from
         # _handle_socket_comms, so we need to override it

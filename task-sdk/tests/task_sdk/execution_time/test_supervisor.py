@@ -1802,6 +1802,39 @@ class TestWatchedSubprocess:
         )
         return proc
 
+    def test_wait_for_exit_after_last_socket_closes(self, mocker):
+        clock = mocker.patch("airflow.sdk.execution_time.supervisor.time", autospec=True)
+        clock.monotonic.return_value = 100.0
+        mocker.patch("airflow.sdk.execution_time.supervisor.MIN_HEARTBEAT_INTERVAL", 5)
+        mocker.patch("airflow.sdk.execution_time.supervisor.KILLED_TASK_CLEANUP_TIME", 4)
+        proc = self._start_activity_subprocess(mocker, execution_timeout=None)
+        proc._last_heartbeat_attempt = 100.0
+        proc._handle_request(SetExecutionTimeout(timeout_seconds=2.0), log=proc.process_log, req_id=1)
+        process = proc._process = mocker.Mock(
+            spec=ProcessTracker, pid=proc.pid, TimeoutExpired=psutil.TimeoutExpired
+        )
+        mocker.patch.object(
+            proc.selector, "select", autospec=True, side_effect=AssertionError("empty selector")
+        )
+
+        def wait(timeout):
+            if clock.monotonic.return_value < 106.0:
+                assert timeout > 0
+                clock.monotonic.return_value += timeout
+                raise psutil.TimeoutExpired(timeout)
+            return -signal.SIGTERM
+
+        process.wait.side_effect = wait
+        assert proc.wait() == -signal.SIGTERM
+        assert process.wait.call_args_list == [
+            mock.call(timeout=5),
+            mock.call(timeout=1),
+            mock.call(timeout=4),
+        ]
+        proc.client.task_instances.heartbeat.assert_called_once()
+        process.send_signal.assert_called_once_with(signal.SIGTERM)
+        proc.process_log.warning.assert_not_called()
+
     def test_python_task_does_not_arm_execution_timeout_at_startup(self, mocker):
         mock_kill = mocker.patch("airflow.sdk.execution_time.supervisor.WatchedSubprocess.kill")
         monotonic = mocker.patch("time.monotonic", autospec=True, return_value=1.0)
@@ -2313,6 +2346,24 @@ class TestWatchedSubprocessKill:
 
         expected_logs.extend(({"event": "Process exited", "logger": "supervisor"},))
         assert logs == expected_logs
+
+    def test_wait_for_exit_with_overdue_deadline(self, watched_subprocess, mock_process):
+        watched_subprocess.selector.get_map.return_value = {}
+        mock_process.wait.return_value = 7
+
+        assert watched_subprocess._service_subprocess(max_wait_time=0) == 7
+
+        watched_subprocess.selector.select.assert_not_called()
+        mock_process.wait.assert_called_once_with(timeout=0.01)
+
+    def test_lost_exit_status_does_not_spin_on_cached_wait(self, watched_subprocess, mock_process):
+        watched_subprocess.selector.get_map.return_value = {}
+        mock_process.wait.return_value = None
+
+        watched_subprocess._service_subprocess(max_wait_time=5)
+        watched_subprocess._service_subprocess(max_wait_time=5)
+
+        watched_subprocess.selector.select.assert_called_once_with(timeout=5)
 
     def test_service_subprocess(self, watched_subprocess, mock_process, mocker):
         """Test `_service_subprocess` processes selector events and handles subprocess exit."""
