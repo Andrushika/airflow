@@ -18,9 +18,10 @@
 Run every task of the example Dags for real and through ``run_task``, and compare the results.
 
 Each Dag gets one real manual run: the scheduler's own state updates decide what runs next, and each
-task runs through the real Execution API and database, so it sees the XComs its upstream tasks really
-stored. The same task then runs through ``run_task`` with those upstream XComs and the run's dates,
-type and partition key, and the two results are compared with the projection of ``test_in_memory_execution_api_contract``.
+task runs on a worker, a forked task process that parses the example Dag file, with a supervisor that
+calls the real Execution API and database, so it sees the XComs its upstream tasks really stored. The
+same task then runs through ``run_task`` with those upstream XComs and the run's dates, type and
+partition key, and the two results are compared with the projection of ``test_in_memory_execution_api_contract``.
 
 Set ``RUN_TASK_CORPUS_REPORT`` to a file path to also write the outcomes there as JSON.
 """
@@ -60,7 +61,6 @@ from airflow.providers.standard.operators.python import PythonVirtualenvOperator
 from airflow.sdk import BaseSensorOperator, Connection as SDKConnection
 from airflow.sdk.api.datamodels._generated import TaskInstance as TIModel
 from airflow.sdk.definitions.mappedoperator import MappedOperator
-from airflow.sdk.execution_time.supervisor import run_task_in_process
 from airflow.sdk.serde import deserialize
 from airflow.sdk.testing import run_task
 from airflow.secrets.environment_variables import EnvironmentVariablesBackend
@@ -306,7 +306,7 @@ def project_server(
     ti_id,
     task_id: str,
     map_index: int,
-    error: BaseException | None,
+    error: str,
     before: dict[tuple[str, int], Any],
 ) -> dict[str, Any]:
     session.expire_all()
@@ -320,7 +320,7 @@ def project_server(
     return {
         "state": TaskInstanceState(ran.state).value if ran.state else None,
         "xcoms": {row.key: deserialize(row.value) for row in rows},
-        "exception": type(error).__name__,
+        "exception": error,
         # Only what this task skipped: earlier tasks of the run may have skipped others already.
         "skipped": sorted(
             other
@@ -396,7 +396,9 @@ def run_in_memory(operator: Any, dag_run: DagRunModel, *, map_index: int, **kwar
             return {"run_task raised": describe_error(e)}
 
 
-def run_on_server(session, dag_run: DagRunModel, ti, *, server_dag, memory_dag, scheduled_state) -> Outcome:
+def run_on_server(
+    session, dag_run: DagRunModel, ti, *, server_dag, memory_dag, scheduled_state, run_on_worker
+) -> Outcome:
     outcome = Outcome(dag_run.dag_id, ti.task_id, ti.map_index)
     key = (ti.task_id, ti.map_index)
     before = {(t.task_id, t.map_index): t.state for t in dag_run.get_task_instances(session=session)}
@@ -409,29 +411,23 @@ def run_on_server(session, dag_run: DagRunModel, ti, *, server_dag, memory_dag, 
     workload_ti = TIModel.model_validate(ExecuteTask.make(ti).ti.model_dump())
     if workload_ti.map_index != ti.map_index:
         outcome.notes.append(f"loop iteration {ti.map_index}, which run_task cannot be told")
-    error: BaseException | None = None
+    error = type(None).__name__
     if scheduled_state == TaskInstanceState.SUCCESS:
         outcome.finished_by_scheduler = True
     else:
         ti.state = TaskInstanceState.QUEUED
         session.commit()
         started = time.monotonic()
-        operator = server_dag.task_dict[ti.task_id]
-        with set_same_conditions(operator):
+        with set_same_conditions(server_dag.task_dict[ti.task_id]):
             try:
                 with stop_if_blocked():
-                    # Without a client, the in-process API knows which task instance calls it, as a
-                    # worker's token tells the server. XCom reads and writes of a loop task need that.
-                    result = run_task_in_process(ti=workload_ti, task=operator)
-                error = result.error
-            except Blocked as e:
-                error = e
-        if isinstance(error, Blocked):
-            outcome.skip_reason = (
-                f"blocked: the real run was still running after {time.monotonic() - started:.0f} s, "
-                "a sensor waiting or a task sleeping"
-            )
-            return outcome
+                    error = run_on_worker(ti, DAG_FILES[dag_run.dag_id], random_seed=0)
+            except Blocked:
+                outcome.skip_reason = (
+                    f"blocked: the real run was still running after {time.monotonic() - started:.0f} s, "
+                    "a sensor waiting or a task sleeping"
+                )
+                return outcome
     outcome.server = project_server(
         session, dag_run, ti_id=ti_id, task_id=key[0], map_index=key[1], error=error, before=before
     )
@@ -518,7 +514,7 @@ def register_corpus(session) -> Registered:
     return registered
 
 
-def run_dag(dag_id: str, session) -> dict[str, dict[int, Outcome]]:
+def run_dag(dag_id: str, session, run_on_worker) -> dict[str, dict[int, Outcome]]:
     outcomes: dict[str, dict[int, Outcome]] = {}
 
     def skip_all(reason: str) -> dict[str, dict[int, Outcome]]:
@@ -600,6 +596,7 @@ def run_dag(dag_id: str, session) -> dict[str, dict[int, Outcome]]:
                 server_dag=server_dag,
                 memory_dag=memory_dag,
                 scheduled_state=ti.state,
+                run_on_worker=run_on_worker,
             )
             outcomes.setdefault(ti.task_id, {})[ti.map_index] = outcome
             if outcome.skip_reason:
@@ -615,9 +612,9 @@ def run_dag(dag_id: str, session) -> dict[str, dict[int, Outcome]]:
     return outcomes
 
 
-def get_outcomes(dag_id: str, session) -> dict[str, dict[int, Outcome]]:
+def get_outcomes(dag_id: str, session, run_on_worker) -> dict[str, dict[int, Outcome]]:
     if dag_id not in OUTCOMES:
-        OUTCOMES[dag_id] = run_dag(dag_id, session)
+        OUTCOMES[dag_id] = run_dag(dag_id, session, run_on_worker)
     return OUTCOMES[dag_id]
 
 
@@ -667,15 +664,60 @@ def _report(request):
     clean_db()
 
 
+PARSED_AGAIN_WHEN_THE_TASK_RUNS = (
+    "the Dag file sets target_time from the clock when it is parsed: a worker parses it again when the "
+    "task runs, and run_task runs the task object it is given, which this test parsed with the clock "
+    "stopped at NOW, while the clock of a sensor's run moves"
+)
+
+KNOWN_DIFFERENCES: dict[tuple[str, str, str], str] = {
+    ("example_sensors", "fire_immediately_async", "trigger"): PARSED_AGAIN_WHEN_THE_TASK_RUNS,
+    (
+        "example_sensors",
+        "timeout_after_second_date_in_the_future_async",
+        "trigger",
+    ): PARSED_AGAIN_WHEN_THE_TASK_RUNS,
+}
+
+
+class KnownDifference(AssertionError):
+    """The results differ in exactly the fields that ``KNOWN_DIFFERENCES`` lists for the task."""
+
+
+def get_known_fields(dag_id: str, task_id: str) -> dict[str, str]:
+    return {
+        field: reason
+        for (known_dag_id, known_task_id, field), reason in KNOWN_DIFFERENCES.items()
+        if (known_dag_id, known_task_id) == (dag_id, task_id)
+    }
+
+
+def mark_known_differences(dag_id: str, task_id: str):
+    """
+    Expect a task with known differences to fail with ``KnownDifference`` only.
+
+    The mark is strict: once a listed difference is gone the test fails until its entry is removed,
+    and any other difference fails it as well.
+    """
+    if not (known := get_known_fields(dag_id, task_id)):
+        return pytest.param(dag_id, task_id, id=f"{dag_id}.{task_id}")
+    reason = "; ".join(f"{field}: {reason}" for field, reason in known.items())
+    marks = pytest.mark.xfail(reason=reason, raises=KnownDifference, strict=True)
+    return pytest.param(dag_id, task_id, id=f"{dag_id}.{task_id}", marks=marks)
+
+
 def check(outcome: Outcome) -> None:
     if outcome.skip_reason:
         pytest.skip(outcome.skip_reason)
+    differing = outcome.get_differing_fields()
+    if differing and differing == sorted(get_known_fields(outcome.dag_id, outcome.task_id)):
+        raise KnownDifference(differing)
     assert outcome.in_memory == outcome.server, outcome.notes
 
 
-@pytest.mark.parametrize(("dag_id", "task_id"), CASES, ids=[f"{d}.{t}" for d, t in CASES])
-def test_run_task_matches_real_run(dag_id, task_id, session, subtests):
-    outcomes = get_outcomes(dag_id, session).get(task_id)
+@pytest.mark.parametrize(("dag_id", "task_id"), [mark_known_differences(*case) for case in CASES])
+def test_run_task_matches_real_run(dag_id, task_id, session, subtests, run_on_worker):
+    outcomes = get_outcomes(dag_id, session, run_on_worker).get(task_id)
     if not outcomes:
         pytest.skip("the real run has no task instance for it")
     if list(outcomes) == [-1]:

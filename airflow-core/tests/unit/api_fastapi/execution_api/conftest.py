@@ -16,10 +16,21 @@
 # under the License.
 from __future__ import annotations
 
+import json
+import os
+import random
+import signal
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import TYPE_CHECKING
+
 import pytest
+import structlog
+from asgiref.sync import SyncToAsync
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from starlette.routing import Mount
+from structlog.testing import CapturingLogger
 
 from airflow import settings
 from airflow.api_fastapi.app import cached_app
@@ -27,7 +38,16 @@ from airflow.api_fastapi.execution_api.app import lifespan
 from airflow.api_fastapi.execution_api.datamodels.token import TIClaims, TIToken
 from airflow.api_fastapi.execution_api.in_process import InProcessExecutionAPI
 from airflow.api_fastapi.execution_api.security import require_auth
+from airflow.executors.workloads.task import ExecuteTask
 from airflow.sdk.api.client import Client
+from airflow.sdk.api.datamodels._generated import BundleInfo, TaskInstance as TIModel
+from airflow.sdk.execution_time.supervisor import ActivitySubprocess
+from airflow.sdk.execution_time.task_runner import main
+
+from tests_common.test_utils.config import conf_vars
+
+if TYPE_CHECKING:
+    from airflow.models.taskinstance import TaskInstance
 
 
 @pytest.fixture(autouse=True)
@@ -109,3 +129,57 @@ def task_sdk_client():
     # The transport stops its event loop and thread when it is garbage collected.
     with client:
         yield client
+
+
+@pytest.fixture
+def run_on_worker(task_sdk_client):
+    """
+    Run a task instance as a worker does, and return the name of the exception its task log reports.
+
+    A supervisor in this process starts a task process that runs ``task_runner.main()``: it parses the
+    Dag file, runs the task and sends its requests to the supervisor, whose client calls this tree's
+    Execution API. The header names the task instance, as a worker's token does.
+
+    A worker on macOS starts a new interpreter; this task process is always forked, so it keeps the
+    test's clock and configuration. It gets what a new process has where this test process differs:
+    asgiref's one ``sync_to_async`` executor, which a fork would leave without its thread once this
+    process used it, and, when ``random_seed`` is given, the random numbers that ``random`` reseeds
+    after a fork.
+    """
+
+    def run(ti: TaskInstance, dag_file: Path, *, random_seed: int | None = None) -> str:
+        def target() -> None:
+            SyncToAsync.single_thread_executor = ThreadPoolExecutor(max_workers=1)
+            if random_seed is not None:
+                random.seed(random_seed)
+            main()
+
+        task_sdk_client.headers["X-Airflow-In-Process-Attempt-Id"] = str(ti.id)
+        bundle = {
+            "name": "worker",
+            "classpath": "airflow.dag_processing.bundles.local.LocalDagBundle",
+            "kwargs": {"path": str(dag_file.parent)},
+        }
+        task_log = CapturingLogger()
+        with conf_vars({("dag_processor", "dag_bundle_config_list"): json.dumps([bundle])}):
+            process = ActivitySubprocess.start(
+                what=TIModel.model_validate(ExecuteTask.make(ti).ti.model_dump()),
+                dag_rel_path=dag_file.name,
+                bundle_info=BundleInfo(name="worker", version=None),
+                client=task_sdk_client,
+                target=target,
+                logger=structlog.wrap_logger(task_log, processors=[]),
+            )
+            try:
+                process.wait()
+            except BaseException:
+                os.killpg(process.pid, signal.SIGKILL)
+                raise
+        errors = (
+            call.kwargs["error_detail"][0]["exc_type"]
+            for call in task_log.calls
+            if call.kwargs.get("event") == "Task failed with exception"
+        )
+        return next(errors, "NoneType")
+
+    return run

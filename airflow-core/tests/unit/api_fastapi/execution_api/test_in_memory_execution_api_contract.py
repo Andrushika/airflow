@@ -14,13 +14,20 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-"""Each scenario runs one task twice, on the real Execution API and through ``run_task``, and compares."""
+"""
+Each scenario runs one task twice, on a worker and through ``run_task``, and compares.
+
+The worker is a supervisor in the test process with a forked task process that parses the scenario's
+Dag file, and the supervisor calls the real Execution API and database. The upstream tasks of the
+scenario run on the worker first, so the task reads the values they really stored.
+"""
 
 from __future__ import annotations
 
 import json
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from unittest import mock
 
@@ -34,7 +41,6 @@ from uuid6 import uuid7
 from airflow.api_fastapi.core_api.datamodels.dag_run import TriggerDAGRunPostBody
 from airflow.api_fastapi.execution_api.routes import execution_api_router
 from airflow.configuration import conf as core_conf
-from airflow.executors.workloads.task import ExecuteTask
 from airflow.models.asset import AssetEvent
 from airflow.models.connection import Connection
 from airflow.models.dagrun import DagRun as DagRunModel
@@ -64,7 +70,7 @@ from airflow.sdk import (
     task,
     task_group,
 )
-from airflow.sdk.api.datamodels._generated import DagRun, DagRunState, DagRunType, TaskInstance as TIModel
+from airflow.sdk.api.datamodels._generated import DagRun, DagRunState, DagRunType
 from airflow.sdk.definitions.timetables.assets import (
     AssetAndTimeSchedule,
     AssetOrTimeSchedule,
@@ -80,9 +86,8 @@ from airflow.sdk.definitions.timetables.trigger import (
     MultipleCronTriggerTimetable,
 )
 from airflow.sdk.exceptions import AirflowSkipException, DownstreamTasksSkipped, ParamValidationError
-from airflow.sdk.execution_time.supervisor import run_task_in_process
 from airflow.sdk.execution_time.xcom import XCom
-from airflow.sdk.serde import deserialize, serialize
+from airflow.sdk.serde import deserialize
 from airflow.sdk.testing import run_task
 from airflow.sdk.testing._execution_api import REFUSED_ROUTES, ROUTES, InMemoryExecutionAPI
 from airflow.utils.state import TaskInstanceState
@@ -128,7 +133,7 @@ def run_details():
 def async_sdk_calls():
     @task
     def extract():
-        return None
+        return [10, 20]
 
     @task
     async def read(ti):
@@ -149,7 +154,7 @@ def async_sdk_calls():
 def upstream_argument():
     @task
     def extract():
-        return [1]
+        return [10, 20, 30]
 
     @task
     def total(values):
@@ -255,7 +260,7 @@ def pull_from_mapped_upstream():
     def total(ti):
         return sum(ti.xcom_pull(task_ids="extract"))
 
-    extract.expand(x=[0, 0, 0]) >> (op := total())
+    extract.expand(x=[1, 2, 3]) >> (op := total())
     return op, {"upstream": {"extract": [1, 2, 3]}}
 
 
@@ -268,7 +273,7 @@ def read_mapped_upstream_without_map_index():
     def total(ti):
         return XCom.get_one(key=XCOM_RETURN_KEY, dag_id=ti.dag_id, run_id=ti.run_id, task_id="extract")
 
-    extract.expand(x=[0, 0, 0]) >> (op := total())
+    extract.expand(x=[1, 2, 3]) >> (op := total())
     return op, {"upstream": {"extract": [1, 2, 3]}}
 
 
@@ -312,7 +317,7 @@ def sequence_access():
     def read(values):
         return [list(values[1:]), list(values[:1]), list(values[::-1]), values[2], len(values)]
 
-    return read(extract.expand(x=[0, 0, 0])), {"upstream": {"extract": [1, 2, 3]}}
+    return read(extract.expand(x=[1, 2, 3])), {"upstream": {"extract": [1, 2, 3]}}
 
 
 def sequence_item_out_of_range():
@@ -324,7 +329,7 @@ def sequence_item_out_of_range():
     def read(values):
         return values[5]
 
-    return read(extract.expand(x=[0, 0, 0])), {"upstream": {"extract": [1, 2, 3]}}
+    return read(extract.expand(x=[1, 2, 3])), {"upstream": {"extract": [1, 2, 3]}}
 
 
 def xcom_key_that_looks_like_the_item_route():
@@ -479,7 +484,7 @@ def read_literal_expansion_count():
 def read_upstream_expansion_count():
     @task
     def extract():
-        return [0]
+        return [10, 20, 30]
 
     @task
     def read(x, ti):
@@ -579,31 +584,12 @@ def write_xcom_to_unmapped_slot():
 
 
 def read_store_in_success_callback():
-    override = conf_vars({("state_store", "clear_on_success"): "True"})
-    entered = False
-
-    def restore(context):
-        nonlocal entered
-        if entered:
-            override.__exit__(None, None, None)
-            entered = False
-
     def observe(context):
-        try:
-            value = context["task_state_store"].get("checkpoint", default="missing")
-            SDKVariable.set("observed_checkpoint", value)
-        finally:
-            restore(context)
+        value = context["task_state_store"].get("checkpoint", default="missing")
+        SDKVariable.set("observed_checkpoint", value)
 
-    @task(
-        on_success_callback=observe,
-        on_failure_callback=restore,
-        on_retry_callback=restore,
-    )
+    @task(on_success_callback=observe)
     def save(task_state_store):
-        nonlocal entered
-        override.__enter__()
-        entered = True
         task_state_store.set("checkpoint", "saved")
         return "done"
 
@@ -802,7 +788,7 @@ def build_group(*, describe_after: bool = False):
 def build_extract():
     @task
     def extract():
-        return [0]
+        return [10, 20, 30]
 
     return extract()
 
@@ -827,22 +813,28 @@ def group_over_kwargs():
     return build_group().expand_kwargs([{"x": 4}, {"x": 5}]), {"map_index": 1}
 
 
+DOUBLED = [[2, 0, 3, None], [4, 1, 3, None], [6, 2, 3, None]]
+
+
 def chain_in_literal_group():
     return build_group(describe_after=True).expand(x=[1, 2, 3]), {
-        "upstream": {"group.double": [20, 40, 60]},
+        "upstream": {"group.double": DOUBLED},
         "map_index": 1,
     }
 
 
 def chain_in_upstream_group():
     return build_group(describe_after=True).expand(x=build_extract()), {
-        "upstream": {"extract": [10, 20, 30], "group.double": [20, 40, 60]},
+        "upstream": {
+            "extract": [10, 20, 30],
+            "group.double": [[20, 0, 3, None], [40, 1, 3, None], [60, 2, 3, None]],
+        },
         "map_index": 1,
     }
 
 
 def read_all_of_group_from_outside():
-    return build_collect(build_group().expand(x=[1, 2, 3])), {"upstream": {"group.double": [2, 4, 6]}}
+    return build_collect(build_group().expand(x=[1, 2, 3])), {"upstream": {"group.double": DOUBLED}}
 
 
 def read_empty_group_from_outside():
@@ -890,8 +882,9 @@ def chain_in_nested_groups():
 
 def read_other_key_of_upstream():
     @task
-    def push():
-        return None
+    def push(ti):
+        ti.xcom_push(key="report", value={"pages": 2})
+        return "done"
 
     @task
     def read(ti):
@@ -904,7 +897,7 @@ def read_other_key_of_upstream():
 def read_own_xcom_with_prior_dates():
     @task
     def push():
-        return None
+        return "done"
 
     @task
     def read(ti):
@@ -1111,6 +1104,7 @@ DAG_KWARGS: dict[Callable, dict[str, Any]] = {
 SCENARIO_CONF: dict[Callable, dict[tuple[str, str], str]] = {
     trigger_cron_string: {("scheduler", "create_cron_data_intervals"): "False"},
     trigger_timedelta: {("scheduler", "create_cron_data_intervals"): "False"},
+    read_store_in_success_callback: {("state_store", "clear_on_success"): "True"},
 }
 
 
@@ -1248,7 +1242,7 @@ def run_in_memory(build, run_values: dict[str, Any] | None = None) -> dict[str, 
     return {
         "state": result.state.value,
         "xcoms": result.xcoms,
-        "exception": type(result.exception),
+        "exception": type(result.exception).__name__,
         "skipped": sorted(t if isinstance(t, str) else t[0] for t in result.skipped_downstream),
         "rendered_fields": result.rendered_fields,
         "rendered_map_index": result.rendered_map_index,
@@ -1272,8 +1266,30 @@ def run_in_memory(build, run_values: dict[str, Any] | None = None) -> dict[str, 
     }
 
 
-def create_server_run(build, dag_maker, session):
-    """Create the real run of the scenario with its upstream values stored, and queue the task instance."""
+def build_dag(build) -> DAG:
+    with DAG("contract", params={"limit": 10}, **DAG_KWARGS.get(build, {"schedule": None})) as dag:
+        build()
+    return dag
+
+
+def write_dag_file(folder: Path, builder: Callable, *args: Any) -> Path:
+    """Write a Dag file that makes its Dag with ``builder`` of this module, for a worker to parse."""
+    names = ", ".join([builder.__name__, *(arg.__name__ for arg in args if callable(arg))])
+    call = ", ".join(arg.__name__ if callable(arg) else repr(arg) for arg in args)
+    path = folder / "contract.py"
+    path.write_text(f"from {__name__} import {names}\n\ndag = {builder.__name__}({call})\n")
+    return path
+
+
+def run_in_worker(ti, session, dag_file: Path, run_on_worker) -> str:
+    with time_machine.travel(NOW, tick=False):
+        error = run_on_worker(ti, dag_file)
+    session.expire_all()
+    return error
+
+
+def create_server_run(build, dag_maker, session, dag_file: Path, run_on_worker):
+    """Create the real run of the scenario, run its upstream tasks on a worker, and queue the task instance."""
     if build in TRIGGERS_TARGET_DAG:
         with dag_maker(TARGET_DAG_ID, serialized=True, schedule=None):
             EmptyOperator(task_id="noop")
@@ -1322,42 +1338,21 @@ def create_server_run(build, dag_maker, session):
             tis.update({(t.task_id, t.map_index): t for t in expanded})
         return tis[task_id, map_index]
 
-    def store_return_value(task_id: str, map_index: int, value: Any) -> None:
-        # The task runner stores no XCom for a task that returned None.
-        if value is None:
-            return
-        upstream_task = dag_maker.dag.task_dict[task_id]
-        multiple_outputs = getattr(upstream_task, "multiple_outputs", False)
-        ti_id = get_ti(task_id, map_index).id
-        if multiple_outputs and isinstance(value, dict):
-            for key, item in value.items():
-                # The whole value replaces a "return_value" key, as the task runner writes it last.
-                if key != XCOM_RETURN_KEY:
-                    session.add(XComModelV2(key=key, value=serialize(item), task_instance_id=ti_id))
-        # The task runner gives the length that a mapped downstream task expands over.
-        has_mapped_dependant = next(upstream_task.iter_mapped_dependants(), None) is not None
-        mapped_length = len(value) if map_index == -1 and has_mapped_dependant else None
-        session.add(
-            XComModelV2(
-                key=XCOM_RETURN_KEY,
-                value=serialize(value),
-                task_instance_id=ti_id,
-                mapped_length=mapped_length,
-            )
-        )
-
-    for task_id, value in kwargs.get("upstream", {}).items():
-        if dag_maker.dag.task_dict[task_id].get_needs_expansion():
-            for index, item in enumerate(value):
-                store_return_value(task_id, index, item)
-        else:
-            store_return_value(task_id, -1, value)
-    for (task_id, key), value in kwargs.get("upstream_xcoms", {}).items():
-        session.add(XComModelV2(key=key, value=serialize(value), task_instance_id=tis[task_id, -1].id))
     for key, value in kwargs.get("variables", {}).items():
         session.add(Variable(key=key, val=value))
     for conn_id, host in kwargs.get("connections", {}).items():
         session.add(Connection(conn_id=conn_id, conn_type="postgres", host=host))
+    session.commit()
+    upstream = kwargs.get("upstream", {})
+    for upstream_task in dag_maker.dag.topological_sort():
+        task_id = upstream_task.task_id
+        if task_id not in upstream:
+            continue
+        for index in range(len(upstream[task_id])) if upstream_task.get_needs_expansion() else [-1]:
+            producer = get_ti(task_id, index)
+            producer.state, producer.try_number = TaskInstanceState.QUEUED, 1
+            session.commit()
+            run_in_worker(producer, session, dag_file, run_on_worker)
     ti = get_ti(operator.task_id, kwargs.get("map_index", -1))
     ti.state = TaskInstanceState.QUEUED
     ti.try_number = kwargs.get("try_number", 1)
@@ -1365,16 +1360,10 @@ def create_server_run(build, dag_maker, session):
     return operator, dag_run, ti
 
 
-def run_on_server(operator, dag_run, ti, session) -> dict[str, Any]:
+def run_on_server(operator, dag_run, ti, session, dag_file: Path, run_on_worker) -> dict[str, Any]:
     # A retry gives the task instance a new id, and the rows of this try keep the old one.
     ti_id = ti.id
-    workload_ti = TIModel.model_validate(ExecuteTask.make(ti).ti.model_dump())
-
-    with time_machine.travel(NOW, tick=False):
-        # Without a client, the in-process API knows which task instance calls it, as a worker's
-        # token tells the server.
-        outcome = run_task_in_process(ti=workload_ti, task=operator)
-    session.expire_all()
+    error = run_in_worker(ti, session, dag_file, run_on_worker)
     rows = session.scalars(select(XComModelV2).where(XComModelV2.task_instance_id == ti.id)).all()
     after = {(t.task_id, t.map_index): t for t in dag_run.get_task_instances(session=session)}
     ran = after[ti.task_id, ti.map_index]
@@ -1385,7 +1374,7 @@ def run_on_server(operator, dag_run, ti, session) -> dict[str, Any]:
     return {
         "state": ran.state,
         "xcoms": {row.key: deserialize(row.value) for row in rows},
-        "exception": type(outcome.error),
+        "exception": error,
         "skipped": sorted(
             task_id
             for task_id in operator.get_flat_relative_ids(upstream=False)
@@ -1438,14 +1427,54 @@ def _clean_db(session):
     clean()
 
 
-@pytest.mark.parametrize("build", SCENARIOS, ids=lambda build: build.__name__)
-def test_in_memory_matches_server(build, dag_maker, session):
+API_ERROR_REACHES_TASK_UNTRANSLATED = (
+    "a request the Execution API refuses raises the client's ServerResponseError in the task: "
+    "InProcessSupervisorComms.send calls _handle_request directly, so the handle_requests loop of a "
+    "worker's supervisor, which answers with an ErrorResponse that the task raises as "
+    "AirflowRuntimeError, never runs"
+)
+
+KNOWN_DIFFERENCES: dict[tuple[Callable, str], str] = {
+    (push_reserved_loop_key, "exception"): API_ERROR_REACHES_TASK_UNTRANSLATED,
+    (delete_reserved_clear_key, "exception"): API_ERROR_REACHES_TASK_UNTRANSLATED,
+    (retry_oversized_mapping_return, "exception"): API_ERROR_REACHES_TASK_UNTRANSLATED,
+    (write_xcom_to_unmapped_slot, "exception"): API_ERROR_REACHES_TASK_UNTRANSLATED,
+}
+
+
+class KnownDifference(AssertionError):
+    """The results differ in exactly the fields that ``KNOWN_DIFFERENCES`` lists for the scenario."""
+
+
+def get_known_fields(build) -> dict[str, str]:
+    return {field: reason for (scenario, field), reason in KNOWN_DIFFERENCES.items() if scenario is build}
+
+
+def mark_known_differences(build):
+    """
+    Expect a scenario with known differences to fail with ``KnownDifference`` only.
+
+    The mark is strict: once a listed difference is gone the test fails until its entry is removed,
+    and any other difference fails it as well.
+    """
+    if not (known := get_known_fields(build)):
+        return pytest.param(build, id=build.__name__)
+    reason = "; ".join(f"{field}: {reason}" for field, reason in known.items())
+    marks = pytest.mark.xfail(reason=reason, raises=KnownDifference, strict=True)
+    return pytest.param(build, id=build.__name__, marks=marks)
+
+
+@pytest.mark.parametrize("build", [mark_known_differences(build) for build in SCENARIOS])
+def test_in_memory_matches_server(build, dag_maker, session, tmp_path, run_on_worker):
+    dag_file = write_dag_file(tmp_path, build_dag, build)
     with conf_vars(SCENARIO_CONF.get(build, {})):
-        operator, dag_run, ti = create_server_run(build, dag_maker, session)
+        operator, dag_run, ti = create_server_run(build, dag_maker, session, dag_file, run_on_worker)
         in_memory = run_in_memory(build, get_scenario_run_values(build, dag_run))
+        server = run_on_server(operator, dag_run, ti, session, dag_file, run_on_worker)
 
-    server = run_on_server(operator, dag_run, ti, session)
-
+    differing = {field for field in server if in_memory.get(field) != server[field]}
+    if differing and differing == get_known_fields(build).keys():
+        raise KnownDifference({field: (in_memory[field], server[field]) for field in differing})
     assert in_memory == server
 
 
@@ -1471,10 +1500,22 @@ def test_conf_the_params_refuse_is_refused_in_memory(conf_overrides_params, dag_
     assert (type(in_memory.value), str(in_memory.value)) == (type(server.value), str(server.value))
 
 
-def build_reader(pull):
+def pull_from_other_run(ti):
+    return ti.xcom_pull(task_ids="push", run_id="earlier")
+
+
+def pull_every_prior_date(ti):
+    return ti.xcom_pull(task_ids="push", include_prior_dates=True)
+
+
+def pull_prior_date_not_in_this_run(ti):
+    return ti.xcom_pull(task_ids="push", map_indexes=-1, include_prior_dates=True)
+
+
+def build_reader(pull, this_run):
     @task
-    def push():
-        return None
+    def push(run_id):
+        return "earlier" if run_id == "earlier" else this_run
 
     @task
     def read(ti):
@@ -1484,6 +1525,12 @@ def build_reader(pull):
     return op
 
 
+def build_reader_dag(pull, this_run) -> DAG:
+    with DAG("contract", schedule=None) as dag:
+        build_reader(pull, this_run)
+    return dag
+
+
 XCOM_ROUTE = "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}"
 
 
@@ -1491,45 +1538,35 @@ XCOM_ROUTE = "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}"
 @pytest.mark.parametrize(
     ("pull", "this_run", "server", "route"),
     [
+        pytest.param(pull_from_other_run, "this", "earlier", f"{XCOM_ROUTE}/slice", id="other-run"),
         pytest.param(
-            lambda ti: ti.xcom_pull(task_ids="push", run_id="earlier"),
-            "this",
-            "earlier",
-            f"{XCOM_ROUTE}/slice",
-            id="other-run",
+            pull_every_prior_date, "this", ["earlier", "this"], f"{XCOM_ROUTE}/slice", id="every-prior-date"
         ),
         pytest.param(
-            lambda ti: ti.xcom_pull(task_ids="push", include_prior_dates=True),
-            "this",
-            ["earlier", "this"],
-            f"{XCOM_ROUTE}/slice",
-            id="every-prior-date",
-        ),
-        pytest.param(
-            lambda ti: ti.xcom_pull(task_ids="push", map_indexes=-1, include_prior_dates=True),
-            None,
-            "earlier",
-            XCOM_ROUTE,
-            id="prior-date-not-in-this-run",
+            pull_prior_date_not_in_this_run, None, "earlier", XCOM_ROUTE, id="prior-date-not-in-this-run"
         ),
     ],
 )
-def test_read_of_another_run_is_refused_in_memory(pull, this_run, server, route, dag_maker, session):
+def test_read_of_another_run_is_refused_in_memory(
+    pull, this_run, server, route, dag_maker, session, tmp_path, run_on_worker
+):
+    dag_file = write_dag_file(tmp_path, build_reader_dag, pull, this_run)
     with dag_maker("contract", serialized=True, schedule=None):
-        op = build_reader(pull)
+        op = build_reader(pull, this_run)
     earlier = dag_maker.create_dagrun(run_id="earlier", logical_date=LOGICAL_DATE - timedelta(days=1))
     dag_run = dag_maker.create_dagrun(logical_date=LOGICAL_DATE)
-    for run, value in ((earlier, "earlier"), (dag_run, this_run)):
-        if value is not None:
-            ti_id = run.get_task_instance("push", session=session).id
-            session.add(XComModelV2(key=XCOM_RETURN_KEY, value=serialize(value), task_instance_id=ti_id))
+    producers = [run.get_task_instance("push", session=session) for run in (earlier, dag_run)]
     ti = dag_run.get_task_instance("read", session=session)
-    ti.state = TaskInstanceState.QUEUED
+    for queued in (*producers, ti):
+        queued.state, queued.try_number = TaskInstanceState.QUEUED, 1
     session.commit()
+    for producer in producers:
+        run_in_worker(producer, session, dag_file, run_on_worker)
     with DAG("contract", schedule=None):
-        in_memory_op = build_reader(pull)
+        in_memory_op = build_reader(pull, this_run)
 
-    assert run_on_server(op.operator, dag_run, ti, session)["xcoms"] == {XCOM_RETURN_KEY: server}
+    server_run = run_on_server(op.operator, dag_run, ti, session, dag_file, run_on_worker)
+    assert server_run["xcoms"] == {XCOM_RETURN_KEY: server}
     with pytest.raises(NotImplementedError) as refused:
         run_task(in_memory_op, upstream={"push": this_run}, logical_date=LOGICAL_DATE)
     assert str(refused.value) == (
