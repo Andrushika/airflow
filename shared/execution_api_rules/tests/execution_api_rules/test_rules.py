@@ -38,26 +38,37 @@ class Outlet:
 ORDERS = {"name": "orders", "uri": "s3://orders"}
 
 
-@pytest.mark.parametrize("key", ["_airflow_loop_state", "_airflow_external_clear_target"])
-def test_reserved_key_is_not_writable(key):
+@pytest.mark.parametrize(
+    ("key", "detail"),
+    [
+        ("_airflow_loop_state", "Reserved loop XCom key"),
+        ("_airflow_external_clear_target", "Reserved XCom key"),
+    ],
+)
+def test_reserved_key_is_not_writable(key, detail):
     with pytest.raises(XComWriteRejected) as rejected:
         check_xcom_key_writable(key)
 
-    assert rejected.value.reason == "reserved_key"
+    assert rejected.value.detail == detail
 
 
 @pytest.mark.parametrize(
-    ("key", "length", "reason"),
+    ("key", "length", "reason", "message"),
     [
-        ("rows", 2, "invalid_mapped_length_key"),
-        ("return_value", 1025, "unmappable_return_value_length"),
+        ("rows", 2, "invalid_mapped_length_key", "mapped_length is only valid for the 'return_value' key."),
+        (
+            "return_value",
+            1025,
+            "unmappable_return_value_length",
+            "pushed value is too large to map as a downstream's dependency",
+        ),
     ],
 )
-def test_mapped_length_is_refused(key, length, reason):
+def test_mapped_length_is_refused(key, length, reason, message):
     with pytest.raises(XComWriteRejected) as rejected:
         check_mapped_length(key, length, max_map_length=1024)
 
-    assert rejected.value.reason == reason
+    assert rejected.value.detail == {"reason": reason, "message": message}
 
 
 def test_mapped_length_within_the_limit_is_accepted():

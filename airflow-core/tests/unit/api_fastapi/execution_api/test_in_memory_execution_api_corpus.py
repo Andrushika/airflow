@@ -421,7 +421,7 @@ def run_on_server(
         with set_same_conditions(server_dag.task_dict[ti.task_id]):
             try:
                 with stop_if_blocked():
-                    error = run_on_worker(ti, DAG_FILES[dag_run.dag_id], random_seed=0)
+                    error, _ = run_on_worker(ti, DAG_FILES[dag_run.dag_id], random_seed=0)
             except Blocked:
                 outcome.skip_reason = (
                     f"blocked: the real run was still running after {time.monotonic() - started:.0f} s, "

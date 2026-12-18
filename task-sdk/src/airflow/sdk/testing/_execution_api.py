@@ -474,10 +474,11 @@ class InMemoryExecutionAPI:
                 max_map_length=conf.getint("core", "max_map_length", fallback=1024),
             )
         except XComWriteRejected as e:
-            return httpx2.Response(400, json={"detail": {"reason": e.reason, "message": e.message}})
+            return httpx2.Response(400, json={"detail": e.detail})
         key = self._get_xcom_key(match, request)
         if not self._has_task_instance(key):
-            return httpx2.Response(404, json=_NOT_FOUND)
+            message = f"Task Instance {match['task_id']!r} not found in {match['run_id']!r}"
+            return httpx2.Response(404, json={"detail": {"reason": "not_found", "message": message}})
         # The client sends no body for a None value, and the server stores it as None.
         self.xcoms[key] = json.loads(request.content) if request.content else None
         return httpx2.Response(201, json={"message": "ok"})
@@ -486,7 +487,7 @@ class InMemoryExecutionAPI:
         try:
             check_xcom_key_writable(match["key"])
         except XComWriteRejected as e:
-            return httpx2.Response(400, json={"detail": {"reason": e.reason, "message": e.message}})
+            return httpx2.Response(400, json={"detail": e.detail})
         self.xcoms.pop(self._get_xcom_key(match, request), None)
         return httpx2.Response(200, json={"message": "ok"})
 

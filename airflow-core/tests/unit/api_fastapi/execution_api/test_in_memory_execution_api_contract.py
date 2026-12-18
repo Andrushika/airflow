@@ -112,6 +112,13 @@ class Wait(BaseOperator):
         return event
 
 
+class WaitWithTimeout(Wait):
+    def execute(self, context):
+        self.defer(
+            trigger=TimeDeltaTrigger(timedelta(minutes=5)), method_name="finish", timeout=timedelta(hours=1)
+        )
+
+
 def run_details():
     @task
     def read(logical_date, ds, params, dag_run):
@@ -370,6 +377,10 @@ def asset_outlet():
 
 def deferral():
     return Wait(task_id="wait"), {}
+
+
+def defer_with_timeout():
+    return WaitWithTimeout(task_id="wait"), {}
 
 
 def reschedule():
@@ -1161,6 +1172,7 @@ SCENARIOS = [
     task_state_store,
     asset_outlet,
     deferral,
+    defer_with_timeout,
     reschedule,
     rendered_fields,
     rendered_map_index,
@@ -1264,6 +1276,15 @@ def get_scenario_run_values(build, dag_run) -> dict[str, Any] | None:
     return None
 
 
+def get_stable_exception(name: str, text: str, run_id: str) -> tuple[str, str]:
+    """
+    Return the class name and text of an exception, with the quoted id of its own run replaced.
+
+    The server run and the in-memory run of a scenario have different run ids, and a message can name it.
+    """
+    return name, text.replace(repr(run_id), "'<run_id>'")
+
+
 def run_in_memory(build, run_values: dict[str, Any] | None = None) -> dict[str, Any]:
     with DAG("contract", params={"limit": 10}, **DAG_KWARGS.get(build, {"schedule": None})):
         op, kwargs = build()
@@ -1271,19 +1292,24 @@ def run_in_memory(build, run_values: dict[str, Any] | None = None) -> dict[str, 
         SDKConnection(conn_id=conn_id, conn_type="postgres", host=host)
         for conn_id, host in kwargs.pop("connections", {}).items()
     ]
-    with time_machine.travel(NOW, tick=False):
+    with (
+        time_machine.travel(NOW, tick=False),
+        mock.patch("airflow.sdk.testing.InMemoryExecutionAPI", new=RecordedAPI),
+    ):
         result = run_task(
             op, connections=connections, **{"logical_date": LOGICAL_DATE, **kwargs, **(run_values or {})}
         )
+    run_id = RecordedAPI.created[-1].run_context.dag_run.run_id
     return {
         "state": result.state.value,
         "xcoms": result.xcoms,
-        "exception": type(result.exception).__name__,
+        "exception": get_stable_exception(type(result.exception).__name__, str(result.exception), run_id),
         "skipped": sorted(t if isinstance(t, str) else t[0] for t in result.skipped_downstream),
         "rendered_fields": result.rendered_fields,
         "rendered_map_index": result.rendered_map_index,
         "variables": result.variables,
         "trigger": (result.trigger_classpath, result.trigger_kwargs),
+        "trigger_timeout": result.trigger_timeout,
         "next": (result.next_method, result.next_kwargs),
         "reschedule_date": result.reschedule_date,
         "outlet_events": sorted(
@@ -1317,7 +1343,7 @@ def write_dag_file(folder: Path, builder: Callable, *args: Any) -> Path:
     return path
 
 
-def run_in_worker(ti, session, dag_file: Path, run_on_worker) -> str:
+def run_in_worker(ti, session, dag_file: Path, run_on_worker) -> tuple[str, str]:
     with time_machine.travel(NOW, tick=False):
         error = run_on_worker(ti, dag_file)
     session.expire_all()
@@ -1410,7 +1436,7 @@ def run_on_server(operator, dag_run, ti, session, dag_file: Path, run_on_worker)
     return {
         "state": ran.state,
         "xcoms": {row.key: deserialize(row.value) for row in rows},
-        "exception": error,
+        "exception": get_stable_exception(*error, dag_run.run_id),
         "skipped": sorted(
             task_id
             for task_id in operator.get_flat_relative_ids(upstream=False)
@@ -1421,6 +1447,7 @@ def run_on_server(operator, dag_run, ti, session, dag_file: Path, run_on_worker)
         "rendered_map_index": ran._rendered_map_index,
         "variables": {row.key: row.val for row in session.scalars(select(Variable))},
         "trigger": (trigger.classpath, trigger.kwargs) if trigger else (None, None),
+        "trigger_timeout": ran.trigger_timeout - NOW if ran.trigger_timeout else None,
         "next": (ran.next_method, deserialize(ran.next_kwargs) if ran.next_kwargs else ran.next_kwargs),
         "reschedule_date": session.scalar(
             select(TaskReschedule.reschedule_date).where(TaskReschedule.ti_id == ti_id)

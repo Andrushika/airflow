@@ -29,7 +29,7 @@ import math
 import os
 import threading
 from collections.abc import Iterable, Iterator, Mapping, Sequence, Set, Sized
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import attrs
@@ -169,8 +169,11 @@ class TaskTestResult:
     :param exception: The exception the task raised, if any.
     :param rendered_fields: The template fields of the task after rendering, by field name.
     :param rendered_map_index: The rendered ``map_index_template`` of the task instance, if it has one.
-    :param skipped_downstream: The downstream tasks the task asked to skip, as task ids, or
-        ``(task_id, map_index)`` pairs for mapped task instances.
+    :param skipped_downstream: The downstream tasks the task asked to skip, each in the form the task
+        sent it. For a task id, Airflow skips every task instance of that task. For a
+        ``(task_id, map_index)`` pair, it skips only the task instance at that map index.
+        ``@task.short_circuit`` sends task ids. Branch operators, such as ``@task.branch``, send pairs
+        with map index ``-1``. A mapped instance of these tasks sends no request, so the list is empty.
     :param outlet_events: The asset events the run records for the task: one for each asset in its
         ``outlets``, with the ``extra`` the task set, and those the task sent through an alias.
     :param variables: Every Variable after the run, by key.
@@ -181,6 +184,8 @@ class TaskTestResult:
         request as if none of them holds.
     :param trigger_classpath: The class of the trigger the task deferred to, if it deferred.
     :param trigger_kwargs: The keyword arguments of that trigger.
+    :param trigger_timeout: The ``timeout`` the task gave the deferral, if it gave one. When it passes
+        before the trigger fires, Airflow fails the task instance.
     :param next_method: The method the task resumes with after the trigger fires.
     :param next_kwargs: The keyword arguments the task resumes with.
     :param reschedule_date: When a sensor in reschedule mode asked to run again, if it did.
@@ -201,6 +206,7 @@ class TaskTestResult:
     triggered_dag_runs: list[TriggeredDagRunRecord] = attrs.field(factory=list)
     trigger_classpath: str | None = None
     trigger_kwargs: dict[str, Any] | None = None
+    trigger_timeout: timedelta | None = None
     next_method: str | None = None
     next_kwargs: dict[str, Any] | None = None
     reschedule_date: datetime | None = None
@@ -451,6 +457,7 @@ def run_task(
             trigger_kwargs=cast(
                 "dict[str, Any]", deserialize(cast("dict", outcome.msg.trigger_kwargs or {}))
             ),
+            trigger_timeout=outcome.msg.trigger_timeout,
             next_method=outcome.msg.next_method,
             next_kwargs=cast("dict[str, Any]", deserialize(outcome.msg.next_kwargs or {})),
         )
@@ -681,7 +688,7 @@ def _check_arguments(
         try:
             check_xcom_key_writable(key)
         except XComWriteRejected as e:
-            raise ValueError(f"upstream_xcoms key {key!r} is reserved: {e.message}") from None
+            raise ValueError(f"upstream_xcoms key {key!r} is reserved: {e}") from None
     if not_text := sorted(key for key, value in variables.items() if not isinstance(value, str)):
         raise TypeError(
             f"Variables hold text. Serialize the value of {not_text} first, as Variable.set does."

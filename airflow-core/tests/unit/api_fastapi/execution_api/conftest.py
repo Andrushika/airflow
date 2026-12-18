@@ -134,7 +134,10 @@ def task_sdk_client():
 @pytest.fixture
 def run_on_worker(task_sdk_client):
     """
-    Run a task instance as a worker does, and return the name of the exception its task log reports.
+    Run a task instance as a worker does, and return the exception its task log reports.
+
+    The exception is its class name and its text, as ``type(e).__name__`` and ``str(e)`` give them:
+    ``("NoneType", "None")`` when the task raised none.
 
     A supervisor in this process starts a task process that runs ``task_runner.main()``: it parses the
     Dag file, runs the task and sends its requests to the supervisor, whose client calls this tree's
@@ -147,7 +150,7 @@ def run_on_worker(task_sdk_client):
     after a fork.
     """
 
-    def run(ti: TaskInstance, dag_file: Path, *, random_seed: int | None = None) -> str:
+    def run(ti: TaskInstance, dag_file: Path, *, random_seed: int | None = None) -> tuple[str, str]:
         def target() -> None:
             SyncToAsync.single_thread_executor = ThreadPoolExecutor(max_workers=1)
             if random_seed is not None:
@@ -176,10 +179,12 @@ def run_on_worker(task_sdk_client):
                 os.killpg(process.pid, signal.SIGKILL)
                 raise
         errors = (
-            call.kwargs["error_detail"][0]["exc_type"]
+            call.kwargs["error_detail"][0]
             for call in task_log.calls
             if call.kwargs.get("event") == "Task failed with exception"
         )
-        return next(errors, "NoneType")
+        if (error := next(errors, None)) is None:
+            return type(None).__name__, str(None)
+        return error["exc_type"], error["exc_value"]
 
     return run

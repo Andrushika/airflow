@@ -26,4 +26,4 @@ def reject_reserved_xcom_key(key: str) -> None:
     try:
         check_xcom_key_writable(key)
     except XComWriteRejected as e:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, e.message) from e
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, e.detail) from e

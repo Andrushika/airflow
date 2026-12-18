@@ -112,13 +112,21 @@ What the test can assert
 
 The returned ``TaskTestResult`` holds the state of this try, the return value, every XCom the task
 pushed, the exception object the task raised, the rendered template fields, the downstream tasks
-a branch asked to skip, the asset events the run records as ``AssetEventRecord`` objects, the
+the task asked to skip, the asset events the run records as ``AssetEventRecord`` objects, the
 Dag runs the task asked Airflow to create as ``TriggeredDagRunRecord`` objects, and the Variables
 after the run. Each ``AssetEventRecord`` holds the partition key of the event. That is
 the key the task gave the event, or else the partition key of the run. For a deferred task the
-result holds the trigger and the method that resumes the task. ``run_task`` stops when the task
-defers. It does not run the trigger, and it cannot continue the task with the resume
-method. For a sensor in reschedule mode the result holds the time of the next poke.
+result holds the trigger, the ``timeout`` the task gave the deferral and the method that resumes
+the task. ``run_task`` stops when the task defers. It does not run the trigger, and it cannot
+continue the task with the resume method. For a sensor in reschedule mode the result holds the
+time of the next poke.
+
+``skipped_downstream`` keeps each task in the form the task sent it, because Airflow treats the
+two forms differently. For a task id, Airflow skips every task instance of that task. For a
+``(task_id, map_index)`` pair, it skips only the task instance at that map index.
+``@task.short_circuit`` sends task ids. Branch operators, such as ``@task.branch``, send pairs
+with map index ``-1``. For example, a ``@task.branch`` task that follows ``a`` and not ``b``
+gives ``[("b", -1)]``. A mapped instance of these tasks sends no request, so the list is empty.
 
 ``run_task`` loads the XComs of the task as a downstream task loads them. An operator of the Dag
 can declare the class of its output, for example with ``output_type``. That class loads. Another

@@ -34,20 +34,19 @@ EXTERNAL_CLEAR_TARGET_XCOM_KEY = "_airflow_external_clear_target"
 
 
 class XComWriteRejected(ValueError):
-    """An XCom write the Execution API refuses, with the reason and message it answers with."""
+    """An XCom write the Execution API refuses with a 400, with the ``detail`` it answers with."""
 
-    def __init__(self, reason: str, message: str) -> None:
-        super().__init__(message)
-        self.reason = reason
-        self.message = message
+    def __init__(self, detail: str | dict[str, str]) -> None:
+        super().__init__(detail if isinstance(detail, str) else detail["message"])
+        self.detail = detail
 
 
 def check_xcom_key_writable(key: str) -> None:
     """Refuse a key that only Airflow writes."""
     if key.startswith(LOOP_XCOM_PREFIX):
-        raise XComWriteRejected("reserved_key", "Reserved loop XCom key")
+        raise XComWriteRejected("Reserved loop XCom key")
     if key == EXTERNAL_CLEAR_TARGET_XCOM_KEY:
-        raise XComWriteRejected("reserved_key", "Reserved XCom key")
+        raise XComWriteRejected("Reserved XCom key")
 
 
 def check_mapped_length(key: str, mapped_length: int | None, *, max_map_length: int) -> None:
@@ -56,11 +55,17 @@ def check_mapped_length(key: str, mapped_length: int | None, *, max_map_length: 
         return
     if key != RETURN_VALUE_KEY:
         raise XComWriteRejected(
-            "invalid_mapped_length_key", f"mapped_length is only valid for the {RETURN_VALUE_KEY!r} key."
+            {
+                "reason": "invalid_mapped_length_key",
+                "message": f"mapped_length is only valid for the {RETURN_VALUE_KEY!r} key.",
+            }
         )
     if mapped_length > max_map_length:
         raise XComWriteRejected(
-            "unmappable_return_value_length", "pushed value is too large to map as a downstream's dependency"
+            {
+                "reason": "unmappable_return_value_length",
+                "message": "pushed value is too large to map as a downstream's dependency",
+            }
         )
 
 

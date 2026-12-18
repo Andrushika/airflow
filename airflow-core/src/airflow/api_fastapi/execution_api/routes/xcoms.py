@@ -820,9 +820,7 @@ def set_xcom(
             key, mapped_length, max_map_length=conf.getint("core", "max_map_length", fallback=1024)
         )
     except XComWriteRejected as e:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail={"reason": e.reason, "message": e.message}
-        ) from e
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=e.detail) from e
 
     # else:
     # TODO: Can/should we check if a client _hasn't_ provided this for an upstream of a mapped task? That
