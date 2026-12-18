@@ -334,6 +334,9 @@ and what a task that sends it does:
 
 .. END AUTO-GENERATED RUN_TASK REFUSALS
 
+A request that ``run_task`` neither answers nor lists here raises ``NotImplementedError`` too, with
+a message that names only the request.
+
 ``run_task`` also raises ``NotImplementedError`` for a task that reads an XCom of another Dag
 run. Examples are ``ti.xcom_pull(dag_id=...)`` and ``ti.xcom_pull(run_id=...)``. ``ti.xcom_pull`` with
 ``include_prior_dates=True`` also reads earlier Dag runs. Without ``map_indexes``, Airflow returns

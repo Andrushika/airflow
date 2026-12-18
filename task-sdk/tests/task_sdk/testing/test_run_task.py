@@ -53,6 +53,7 @@ from airflow.sdk import (
     task_group,
 )
 from airflow.sdk._shared.secrets_masker import _secrets_masker, redact
+from airflow.sdk.api.client import VariableOperations
 from airflow.sdk.api.datamodels._generated import DagRun, DagRunState, DagRunType
 from airflow.sdk.bases.xcom import BaseXCom
 from airflow.sdk.definitions.timetables.assets import AssetAndTimeSchedule, PartitionedAtRuntime
@@ -411,13 +412,28 @@ def test_refused_route_says_what_the_task_did(route):
     ]
 
 
-def test_request_to_an_unknown_route_is_named():
-    api = build_api()
+@mock.patch.object(
+    VariableOperations,
+    "get",
+    autospec=True,
+    side_effect=lambda operations, key: operations.client.get(f"variable-history/{key}"),
+)
+def test_request_to_a_route_run_task_does_not_declare_is_refused(get):
+    with DAG("undeclared", schedule=None):
 
-    response = api(httpx2.Request("GET", "http://in-memory.invalid./unknown/x"))
+        @task
+        def read():
+            return Variable.get("a")
 
-    assert response.status_code == 501
-    assert api.unhandled == ["run_task does not support the Execution API request GET /unknown/x"]
+        op = read()
+
+    with pytest.raises(NotImplementedError) as refused:
+        run_task(op, variables={"a": "1"})
+
+    assert str(refused.value) == (
+        "run_task does not support the Execution API request GET /variable-history/a, "
+        "a route it does not declare"
+    )
 
 
 @pytest.mark.parametrize(

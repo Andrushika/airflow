@@ -1692,16 +1692,16 @@ def get_task_routes() -> dict[str, tuple[set[str], Any]]:
     return routes
 
 
-def test_every_real_route_is_classified():
+def test_every_declared_route_matches_the_real_server():
     task_routes = get_task_routes()
 
     assert ROUTES.keys().isdisjoint(REFUSED_ROUTES)
-    assert task_routes.keys() == ROUTES.keys() | REFUSED_ROUTES.keys()
+    assert (ROUTES.keys() | REFUSED_ROUTES.keys()) - task_routes.keys() == set()
     assert all(spec.refused_query.keys().isdisjoint(spec.query) for spec in ROUTES.values())
     assert {
-        route: ({*spec.query, *spec.refused_query}, get_body_shape(spec.body))
+        route: ({*spec.query, *spec.refused_query} - task_routes[route][0], get_body_shape(spec.body))
         for route, spec in ROUTES.items()
-    } == {route: task_routes[route] for route in ROUTES}
+    } == {route: (set(), task_routes[route][1]) for route in ROUTES}
 
 
 def build_api() -> InMemoryExecutionAPI:

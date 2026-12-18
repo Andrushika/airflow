@@ -96,11 +96,12 @@ class RouteSpec:
 
 # The routes of the real Execution API that this server answers, as "METHOD path", with the method that
 # answers each, the query parameters it answers, those it refuses with what a task that sends one does,
-# and the type of the request body. A request with any other query parameter, or with a body that its
-# type rejects, is refused. airflow-core's contract test fails when a route a task may call is neither
-# here nor in REFUSED_ROUTES, or when a query parameter or body type of a route here differs from the
-# real one. The first matching entry of either table wins, so a literal path segment is listed before a
-# parameter in its place.
+# and the type of the request body. A request to a route in neither table, with any other query
+# parameter, or with a body that its type rejects, is refused. airflow-core's contract test fails when a
+# route of either table, or a query parameter here, is not on the real server, or when a body type here
+# differs from the real one. A real route or query parameter that neither table names passes it: a task
+# sends one only once the Task SDK client does, and this server refuses it. The first matching entry of
+# either table wins, so a literal path segment is listed before a parameter in its place.
 ROUTES: dict[str, RouteSpec] = {
     "PATCH /task-instances/{task_instance_id}/run": RouteSpec(
         "_start_task_instance",
@@ -178,8 +179,8 @@ ROUTES: dict[str, RouteSpec] = {
     ),
 }
 
-# The other routes of the real Execution API that a task's token may call, with what a task that sends
-# the request does, which completes "run_task does not support a task that ...".
+# Routes of the real Execution API that a task's token may call and this server refuses, with what a task
+# that sends the request does, which completes "run_task does not support a task that ...".
 REFUSED_ROUTES: dict[str, str] = {
     "PATCH /task-instances/{task_instance_id}/dag-run-note": "sets the note of its Dag run",
     "GET /task-instances/breadcrumbs": "reads the finished task instances of a Dag run",
@@ -297,8 +298,10 @@ class InMemoryExecutionAPI:
 
     def __call__(self, request: httpx2.Request) -> httpx2.Response:
         route, match = self._match_route(request)
-        if match is None or route not in ROUTES:
-            return self._refuse(request, REFUSED_ROUTES.get(route))
+        if match is None:
+            return self._refuse(request, None, ", a route it does not declare")
+        if route not in ROUTES:
+            return self._refuse(request, REFUSED_ROUTES[route])
         spec = ROUTES[route]
         for name in request.url.params:
             if name not in spec.query:
