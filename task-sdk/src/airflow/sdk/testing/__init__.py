@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import itertools
 import json
 import math
 import os
@@ -43,12 +44,6 @@ from airflow.sdk._shared.execution_api_rules import (
     plan_outlet_events,
 )
 from airflow.sdk._shared.secrets_masker import SecretsMasker, _secrets_masker
-from airflow.sdk._shared.timetables import (
-    infer_events_interval,
-    infer_exact_interval,
-    infer_interval_ending_at,
-    pick_earliest_start,
-)
 from airflow.sdk.api.datamodels._generated import (
     AssetEventDagRunReference,
     AssetReferenceAssetEventDagRun,
@@ -247,8 +242,8 @@ class DagRunInputs:
     :param logical_date: The run's logical date. ``None`` is a run without one. If not given, it is
         now, or ``None`` for a run that asset events triggered.
     :param data_interval: The run's data interval. If not given, a manual run gets the interval
-        Airflow gives a run triggered with this logical date, by the rule ``run_task`` shares with
-        airflow-core. Give it for a ``CronDataIntervalTimetable``, a custom timetable, or a
+        Airflow gives a run triggered with this logical date, which ``run_task`` works out as
+        airflow-core does. Give it for a ``CronDataIntervalTimetable``, a custom timetable, or a
         scheduled or backfill run of a Dag with a schedule. Otherwise ``run_task`` raises
         ``ValueError``.
     :param run_after: When the run is due. If not given, it is now. The run id is made from it.
@@ -524,8 +519,9 @@ def _infer_manual_data_interval(timetable: object, logical_date: datetime) -> tu
     """
     Return the data interval airflow-core gives a run triggered with ``logical_date``.
 
-    Each timetable takes the shared rule its airflow-core class uses. The exact type picks it, as a
-    subclass can compute the interval in another way.
+    Each branch repeats the ``infer_manual_data_interval`` of an airflow-core timetable, and airflow-core's
+    contract test compares the result with a run its REST API triggers. The exact type picks the branch, as
+    a subclass can compute the interval in another way.
     """
     if type(timetable) in (
         NullTimetable,
@@ -535,27 +531,45 @@ def _infer_manual_data_interval(timetable: object, logical_date: datetime) -> tu
         PartitionedAtRuntime,
         PartitionedAssetTimetable,
     ):
-        return infer_exact_interval(logical_date)
+        return logical_date, logical_date
     if (
         type(timetable) is CronTriggerTimetable
         or type(timetable) is DeltaTriggerTimetable
         or type(timetable) is CronPartitionTimetable
     ):
-        return infer_interval_ending_at(logical_date, timetable.interval)
+        return logical_date - timetable.interval, logical_date
     if type(timetable) is DeltaDataIntervalTimetable:
-        return infer_interval_ending_at(logical_date, timetable.delta)
+        return logical_date - timetable.delta, logical_date
     if type(timetable) is EventsTimetable:
-        return infer_events_interval(
-            logical_date, timetable.event_dates, restrict_to_events=timetable.restrict_to_events
-        )
+        return _infer_events_interval(timetable, logical_date)
     if type(timetable) is AssetOrTimeSchedule or type(timetable) is AssetAndTimeSchedule:
         return _infer_manual_data_interval(timetable.timetable, logical_date)
     if type(timetable) is MultipleCronTriggerTimetable:
-        return pick_earliest_start(_infer_manual_data_interval(t, logical_date) for t in timetable.timetables)
+        return min(
+            (_infer_manual_data_interval(t, logical_date) for t in timetable.timetables),
+            key=lambda interval: interval[0],
+        )
     raise ValueError(
         f"run_task cannot work out the data interval of a {type(timetable).__name__}: only airflow-core "
         "computes it. Pass data_interval=(start, end) to DagRunInputs."
     )
+
+
+def _infer_events_interval(timetable: EventsTimetable, logical_date: datetime) -> tuple[datetime, datetime]:
+    """
+    Return the interval that is exact at ``logical_date``, unless the timetable is restricted to its events.
+
+    Then it is exact at the most recent event at or before ``logical_date``, or at the first event if all
+    of them are later.
+    """
+    if not timetable.restrict_to_events or not timetable.event_dates:
+        return logical_date, logical_date
+    if logical_date < timetable.event_dates[0]:
+        return timetable.event_dates[0], timetable.event_dates[0]
+    most_recent_event = next(
+        itertools.dropwhile(lambda when: when > logical_date, timetable.event_dates[::-1])
+    )
+    return most_recent_event, most_recent_event
 
 
 def _is_mapped(task: Any) -> bool:

@@ -19,13 +19,13 @@ from __future__ import annotations
 import datetime
 import functools
 import math
+import operator
 import time
 from types import NoneType
 from typing import TYPE_CHECKING, Any
 
 import structlog
 
-from airflow._shared.timetables import infer_interval_ending_at, pick_earliest_start
 from airflow._shared.timezones.timezone import (
     coerce_datetime,
     make_aware,
@@ -55,8 +55,10 @@ class _TriggerTimetable(Timetable):
     _interval: datetime.timedelta | relativedelta
 
     def infer_manual_data_interval(self, *, run_after: DateTime) -> DataInterval:
-        start, end = infer_interval_ending_at(run_after, self._interval)
-        return DataInterval(coerce_datetime(start), end)
+        return DataInterval(
+            coerce_datetime(run_after - self._interval),
+            run_after,
+        )
 
     def _calc_first_run(self) -> DateTime:
         """
@@ -298,8 +300,10 @@ class MultipleCronTriggerTimetable(Timetable):
         return ", ".join(t.summary for t in self._timetables)
 
     def infer_manual_data_interval(self, *, run_after: DateTime) -> DataInterval:
-        return pick_earliest_start(
-            t.infer_manual_data_interval(run_after=run_after) for t in self._timetables
+        intervals = (t.infer_manual_data_interval(run_after=run_after) for t in self._timetables)
+        return min(
+            (x for x in intervals if x),
+            key=operator.attrgetter("start"),
         )
 
     def next_dagrun_info(

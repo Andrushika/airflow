@@ -56,6 +56,7 @@ from airflow.sdk._shared.secrets_masker import _secrets_masker, redact
 from airflow.sdk.api.datamodels._generated import DagRun, DagRunState, DagRunType
 from airflow.sdk.bases.xcom import BaseXCom
 from airflow.sdk.definitions.timetables.assets import AssetAndTimeSchedule, PartitionedAtRuntime
+from airflow.sdk.definitions.timetables.events import EventsTimetable
 from airflow.sdk.definitions.timetables.interval import CronDataIntervalTimetable
 from airflow.sdk.definitions.timetables.trigger import CronPartitionTimetable, CronTriggerTimetable
 from airflow.sdk.exceptions import (
@@ -1031,6 +1032,28 @@ def test_manual_run_of_a_dag_with_a_schedule_gets_its_data_interval():
         op = task(read_data_interval)()
 
     assert run_task(op).return_value == ["2026-03-05T08:30:00+00:00"] * 2
+
+
+EVENTS = [datetime(2026, 3, 1, tzinfo=UTC), datetime(2026, 3, 10, tzinfo=UTC)]
+
+
+@pytest.mark.parametrize(
+    ("event_dates", "logical_date", "expected"),
+    [
+        pytest.param(EVENTS, datetime(2026, 2, 1, tzinfo=UTC), EVENTS[0], id="before-first-event"),
+        pytest.param(EVENTS, EVENTS[1], EVENTS[1], id="at-an-event"),
+        pytest.param([], LOGICAL_DATE, LOGICAL_DATE, id="no-events"),
+    ],
+)
+def test_manual_run_restricted_to_events_gets_an_event_as_its_data_interval(
+    event_dates, logical_date, expected
+):
+    with DAG("data_interval", schedule=EventsTimetable(event_dates, restrict_to_events=True)):
+        op = task(read_data_interval)()
+
+    result = run_task(op, dag_run=DagRunInputs(logical_date=logical_date))
+
+    assert result.return_value == [expected.isoformat()] * 2
 
 
 class OwnCronTriggerTimetable(CronTriggerTimetable):

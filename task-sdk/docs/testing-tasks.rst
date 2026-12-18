@@ -99,7 +99,7 @@ What the test gives
   * ``conf``: the ``conf`` of the run.
   * ``logical_date``, ``data_interval`` and ``run_after``: the dates of the run. If the data interval
     is not given, a manual run gets the interval Airflow gives a run triggered with that logical
-    date. ``run_task`` computes it with the rule it shares with airflow-core. This covers no
+    date. ``run_task`` works it out as airflow-core does. This covers no
     schedule, a cron string with the default config, a ``timedelta``, ``@once``, ``@continuous``,
     assets, events and the trigger timetables. Give the data interval for a
     ``CronDataIntervalTimetable`` (a cron string with ``[scheduler] create_cron_data_intervals``

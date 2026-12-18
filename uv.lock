@@ -234,7 +234,6 @@ apache-airflow-shared-secrets-masker = false
 apache-airflow-shared-serialization = false
 apache-airflow-shared-state = false
 apache-airflow-shared-template-rendering = false
-apache-airflow-shared-timetables = false
 apache-airflow-shared-timezones = false
 apache-airflow-task-sdk = false
 apache-airflow-task-sdk-integration-tests = false
@@ -387,7 +386,6 @@ members = [
     "apache-airflow-shared-serialization",
     "apache-airflow-shared-state",
     "apache-airflow-shared-template-rendering",
-    "apache-airflow-shared-timetables",
     "apache-airflow-shared-timezones",
     "apache-airflow-task-sdk",
     "apache-airflow-task-sdk-integration-tests",
@@ -1687,7 +1685,6 @@ ci-image = [
     { name = "apache-airflow-shared-serialization" },
     { name = "apache-airflow-shared-state" },
     { name = "apache-airflow-shared-template-rendering" },
-    { name = "apache-airflow-shared-timetables" },
     { name = "apache-airflow-shared-timezones" },
     { name = "apache-airflow-task-sdk", extra = ["all"] },
     { name = "apache-airflow-task-sdk-integration-tests" },
@@ -1718,7 +1715,6 @@ dev = [
     { name = "apache-airflow-shared-serialization" },
     { name = "apache-airflow-shared-state" },
     { name = "apache-airflow-shared-template-rendering" },
-    { name = "apache-airflow-shared-timetables" },
     { name = "apache-airflow-shared-timezones" },
     { name = "apache-airflow-task-sdk", extra = ["all"] },
     { name = "apache-airflow-task-sdk-integration-tests" },
@@ -2014,7 +2010,6 @@ ci-image = [
     { name = "apache-airflow-shared-serialization", editable = "shared/serialization" },
     { name = "apache-airflow-shared-state", editable = "shared/state" },
     { name = "apache-airflow-shared-template-rendering", editable = "shared/template_rendering" },
-    { name = "apache-airflow-shared-timetables", editable = "shared/timetables" },
     { name = "apache-airflow-shared-timezones", editable = "shared/timezones" },
     { name = "apache-airflow-task-sdk", extras = ["all"], editable = "task-sdk" },
     { name = "apache-airflow-task-sdk-integration-tests", editable = "task-sdk-integration-tests" },
@@ -2045,7 +2040,6 @@ dev = [
     { name = "apache-airflow-shared-serialization", editable = "shared/serialization" },
     { name = "apache-airflow-shared-state", editable = "shared/state" },
     { name = "apache-airflow-shared-template-rendering", editable = "shared/template_rendering" },
-    { name = "apache-airflow-shared-timetables", editable = "shared/timetables" },
     { name = "apache-airflow-shared-timezones", editable = "shared/timezones" },
     { name = "apache-airflow-task-sdk", extras = ["all"], editable = "task-sdk" },
     { name = "apache-airflow-task-sdk-integration-tests", editable = "task-sdk-integration-tests" },
@@ -9732,29 +9726,6 @@ mypy = [
 ]
 
 [package.metadata]
-
-[package.metadata.requires-dev]
-dev = [{ name = "apache-airflow-devel-common", editable = "devel-common" }]
-mypy = [{ name = "apache-airflow-devel-common", extras = ["mypy"], editable = "devel-common" }]
-
-[[package]]
-name = "apache-airflow-shared-timetables"
-version = "0.0"
-source = { editable = "shared/timetables" }
-dependencies = [
-    { name = "python-dateutil" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "apache-airflow-devel-common" },
-]
-mypy = [
-    { name = "apache-airflow-devel-common", extra = ["mypy"] },
-]
-
-[package.metadata]
-requires-dist = [{ name = "python-dateutil", specifier = ">=2.7.0" }]
 
 [package.metadata.requires-dev]
 dev = [{ name = "apache-airflow-devel-common", editable = "devel-common" }]
