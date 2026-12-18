@@ -25,6 +25,7 @@ scenario run on the worker first, so the task reads the values they really store
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -33,6 +34,7 @@ from typing import Annotated, Any, Union, get_args, get_origin
 from unittest import mock
 
 import attrs
+import httpx2
 import pendulum
 import pytest
 import time_machine
@@ -1725,6 +1727,22 @@ def test_every_declared_route_matches_the_real_server():
         route: ({*spec.query, *spec.refused_query} - task_routes[route][0], get_body_shape(spec.body))
         for route, spec in ROUTES.items()
     } == {route: (set(), task_routes[route][1]) for route in ROUTES}
+
+
+def test_every_undeclared_route_is_refused():
+    api = build_api()
+    swallowed = {}
+    for route in get_task_routes().keys() - ROUTES.keys() - REFUSED_ROUTES.keys():
+        method, template = route.split(" ", 1)
+        request = httpx2.Request(method, f"http://in-memory.invalid.{re.sub(r'{[^}]+}', 'x', template)}")
+        if (matched := api._match_route(request)[0]) in ROUTES:
+            swallowed[route] = matched
+
+    assert swallowed == {}, (
+        "The in-memory Execution API of run_task answers each of these real routes as the declared route "
+        "it maps to. Declare each in ROUTES or REFUSED_ROUTES of airflow.sdk.testing._execution_api, ahead "
+        "of the route that swallows it."
+    )
 
 
 def build_api() -> InMemoryExecutionAPI:

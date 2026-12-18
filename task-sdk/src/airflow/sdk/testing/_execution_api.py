@@ -98,10 +98,11 @@ class RouteSpec:
 # answers each, the query parameters it answers, those it refuses with what a task that sends one does,
 # and the type of the request body. A request to a route in neither table, with any other query
 # parameter, or with a body that its type rejects, is refused. airflow-core's contract test fails when a
-# route of either table, or a query parameter here, is not on the real server, or when a body type here
-# differs from the real one. A real route or query parameter that neither table names passes it: a task
-# sends one only once the Task SDK client does, and this server refuses it. The first matching entry of
-# either table wins, so a literal path segment is listed before a parameter in its place.
+# route of either table, or a query parameter here, is not on the real server, when a body type here
+# differs from the real one, or when a real route that neither table names matches a route here, which
+# this server would answer. Any other real route or query parameter that neither table names passes it: a
+# task sends one only once the Task SDK client does, and this server refuses it. The first matching entry
+# of either table wins, so a literal path segment is listed before a parameter in its place.
 ROUTES: dict[str, RouteSpec] = {
     "PATCH /task-instances/{task_instance_id}/run": RouteSpec(
         "_start_task_instance",
