@@ -1463,19 +1463,7 @@ def _clean_db(session):
     clean()
 
 
-API_ERROR_REACHES_TASK_UNTRANSLATED = (
-    "a request the Execution API refuses raises the client's ServerResponseError in the task: "
-    "InProcessSupervisorComms.send calls _handle_request directly, so the handle_requests loop of a "
-    "worker's supervisor, which answers with an ErrorResponse that the task raises as "
-    "AirflowRuntimeError, never runs"
-)
-
-KNOWN_DIFFERENCES: dict[tuple[Callable, str], str] = {
-    (push_reserved_loop_key, "exception"): API_ERROR_REACHES_TASK_UNTRANSLATED,
-    (delete_reserved_clear_key, "exception"): API_ERROR_REACHES_TASK_UNTRANSLATED,
-    (retry_oversized_mapping_return, "exception"): API_ERROR_REACHES_TASK_UNTRANSLATED,
-    (write_xcom_to_unmapped_slot, "exception"): API_ERROR_REACHES_TASK_UNTRANSLATED,
-}
+KNOWN_DIFFERENCES: dict[tuple[Callable, str], str] = {}
 
 
 class KnownDifference(AssertionError):

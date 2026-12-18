@@ -168,6 +168,28 @@ def triggering_asset_events():
     return read(), {"triggering_asset_events": {Asset("s3://in"): [{"rows": 1}, {"rows": 2}]}}
 
 
+def refused_request_caught():
+    @task
+    def write(ti):
+        try:
+            ti.xcom_push(key="_airflow_loop_probe", value=17)
+        except AirflowRuntimeError as e:
+            return [e.error.error.value, e.error.detail["status_code"]]
+
+    return write(), {}
+
+
+def async_refused_request_caught():
+    @task
+    async def write(ti):
+        try:
+            await ti.axcom_push(key="_airflow_loop_probe", value=17)
+        except AirflowRuntimeError as e:
+            return [e.error.error.value, e.error.detail["status_code"]]
+
+    return write(), {}
+
+
 @pytest.mark.parametrize(
     ("build", "expected"),
     [
@@ -180,6 +202,10 @@ def triggering_asset_events():
             triggering_asset_events,
             ["asset_triggered", None, "asset_triggered", [{"rows": 1}, {"rows": 2}]],
             id="triggering-asset-events",
+        ),
+        pytest.param(refused_request_caught, ["API_SERVER_ERROR", 400], id="refused-request-caught"),
+        pytest.param(
+            async_refused_request_caught, ["API_SERVER_ERROR", 400], id="async-refused-request-caught"
         ),
     ],
 )

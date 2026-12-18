@@ -77,7 +77,7 @@ from airflow.sdk.api.datamodels._generated import (
     TerminalStateNonSuccess,
 )
 from airflow.sdk.configuration import conf
-from airflow.sdk.exceptions import ErrorType
+from airflow.sdk.exceptions import AirflowRuntimeError, ErrorType
 from airflow.sdk.execution_time import comms
 from airflow.sdk.execution_time.comms import (
     AssetEventsResult,
@@ -1209,37 +1209,42 @@ class WatchedSubprocess:
                     token = otel_context.attach(ctx)
                 with self._request_scope(request):
                     self._handle_request(msg, log, request.id)
-            except ServerResponseError as e:
-                error = ErrorResponse.from_server_error(e)
-                log.error("API server error", **(error.detail or {}))
-
-                # Send error response back to task so that the error appears in the task logs
-                self.send_msg(msg=None, error=error, request_id=request.id)
             except Exception as e:
                 # Generic exception handling so a transient network error (httpx2.ConnectError /
                 # httpx2.TimeoutException) or any other exception
                 # doesn't crash this generator and crash the IPC communication between supervisor and task.
-                log.exception(
-                    "Unhandled exception while handling task request",
-                    request_id=request.id,
-                    exc_info=e,
-                )
-                with suppress(Exception):
-                    self.send_msg(
-                        msg=None,
-                        error=ErrorResponse(
-                            error=ErrorType.API_SERVER_ERROR,
-                            detail={
-                                "status_code": None,
-                                "message": str(e),
-                                "exception_type": type(e).__name__,
-                            },
-                        ),
-                        request_id=request.id,
-                    )
+                self._send_request_error(e, log, request.id)
             finally:
                 if token is not None:
                     otel_context.detach(token)
+
+    def _send_request_error(self, e: Exception, log: FilteringBoundLogger, req_id: int) -> None:
+        """Answer the request whose handling raised ``e`` with the error that the task raises."""
+        if isinstance(e, ServerResponseError):
+            error = ErrorResponse.from_server_error(e)
+            log.error("API server error", **(error.detail or {}))
+
+            # Send error response back to task so that the error appears in the task logs
+            self.send_msg(msg=None, error=error, request_id=req_id)
+            return
+        log.exception(
+            "Unhandled exception while handling task request",
+            request_id=req_id,
+            exc_info=e,
+        )
+        with suppress(Exception):
+            self.send_msg(
+                msg=None,
+                error=ErrorResponse(
+                    error=ErrorType.API_SERVER_ERROR,
+                    detail={
+                        "status_code": None,
+                        "message": str(e),
+                        "exception_type": type(e).__name__,
+                    },
+                ),
+                request_id=req_id,
+            )
 
     def _request_scope(self, request: _RequestFrame) -> AbstractContextManager[None]:
         """Return a context manager that wraps the handling of ``request``; subclasses override to scope API calls."""
@@ -2531,7 +2536,7 @@ def in_process_api_server():
     return api
 
 
-_IN_PROCESS_RESPONSE_SINK: ContextVar[deque[BaseModel | None] | None] = ContextVar(
+_IN_PROCESS_RESPONSE_SINK: ContextVar[deque[BaseModel | AirflowRuntimeError | None] | None] = ContextVar(
     "in_process_response_sink", default=None
 )
 """Where :meth:`InProcessTestSupervisor.send_msg` must deliver the response it is about to send.
@@ -2583,15 +2588,20 @@ class InProcessSupervisorComms:
             hide_supervisor_comms() if _has_per_request_server_context() else set_supervisor_comms(None)
         )
 
-        responses: deque[BaseModel | None] = deque()
+        responses: deque[BaseModel | AirflowRuntimeError | None] = deque()
         token = _IN_PROCESS_RESPONSE_SINK.set(responses)
         try:
             with hidden_comms:
                 self.supervisor._handle_request(msg, log, 0)  # type: ignore[arg-type]
+        except Exception as e:
+            self.supervisor._send_request_error(e, log, 0)
         finally:
             _IN_PROCESS_RESPONSE_SINK.reset(token)
 
-        return responses.popleft() if responses else None
+        response = responses.popleft() if responses else None
+        if isinstance(response, AirflowRuntimeError):
+            raise response
+        return response
 
     async def asend(self, msg: BaseModel) -> BaseModel | None:
         """Send a request from async code, on a worker thread as a task's real comms do, so the event loop keeps running."""
@@ -2861,7 +2871,7 @@ class InProcessTestSupervisor(ActivitySubprocess):
             # anything queued in-process would never reach it.
             super().send_msg(msg, request_id, error=error, **dump_opts)
             return
-        sink.append(msg)
+        sink.append(msg if error is None else AirflowRuntimeError(error=error))
 
     @classmethod
     def run_trigger_in_process(cls, *, trigger, ti):

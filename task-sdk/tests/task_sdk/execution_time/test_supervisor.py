@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import inspect
 import json
@@ -5510,6 +5511,55 @@ class TestInProcessTestSupervisor:
 
         assert received == [VariableResult(key="test_key", value="test_value")]
         comms_send.assert_called_once_with(supervisor.comms, MaskSecret(value="test_value", name="test_key"))
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            pytest.param(_response_error(400, {"reason": "reserved_key"}), id="refused"),
+            pytest.param(httpx2.ConnectError("connection refused"), id="unreachable"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "send",
+        [
+            pytest.param(lambda comms, msg: comms.send(msg), id="send"),
+            pytest.param(lambda comms, msg: asyncio.run(comms.asend(msg)), id="asend"),
+        ],
+    )
+    def test_failed_request_raises_in_process_what_it_raises_on_a_worker(self, error, send, mocker):
+        supervisor = InProcessTestSupervisor(
+            id=TI_ID,
+            pid=12345,
+            process=mocker.Mock(spec=psutil.Process),
+            process_log=mocker.MagicMock(spec=FilteringBoundLogger),
+            client=mocker.MagicMock(spec=sdk_client.Client),
+        )
+        supervisor.comms = InProcessSupervisorComms(supervisor=supervisor)
+        supervisor.client.variables.delete.side_effect = error
+        request = DeleteVariable(key="test_key")
+
+        on_worker: list[AirflowRuntimeError] = []
+        with supervisor._setup_subprocess_socket() as child_sock:
+            comms = CommsDecoder(socket=child_sock)
+
+            def send_over_the_socket():
+                try:
+                    comms.send(request)
+                except AirflowRuntimeError as e:
+                    on_worker.append(e)
+
+            reader = threading.Thread(target=send_over_the_socket, daemon=True)
+            reader.start()
+            reader.join(10)
+
+            assert not reader.is_alive(), "supervisor never answered the request sent on its socket"
+
+        with pytest.raises(AirflowRuntimeError) as in_process:
+            send(supervisor.comms, request)
+
+        [worker_error] = on_worker
+        assert type(in_process.value) is type(worker_error)
+        assert in_process.value.error == worker_error.error
 
     def test_inprocess_failure_callback_receives_exception(
         self,
