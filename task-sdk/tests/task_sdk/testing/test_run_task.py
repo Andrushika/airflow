@@ -74,7 +74,13 @@ from airflow.sdk.serde import (
     deserialize,
     serialize,
 )
-from airflow.sdk.testing import AssetEventRecord, DagRunInputs, TriggeredDagRunRecord, run_task
+from airflow.sdk.testing import (
+    AssetEventRecord,
+    DagRunInputs,
+    DeferralRecord,
+    TriggeredDagRunRecord,
+    run_task,
+)
 from airflow.sdk.testing._execution_api import REFUSED_ROUTES, ROUTES, InMemoryExecutionAPI
 
 from tests_common.test_utils.config import conf_vars
@@ -85,7 +91,12 @@ NOW = datetime(2026, 3, 5, 8, 30, tzinfo=UTC)
 
 class WaitThenFinish(BaseOperator):
     def execute(self, context):
-        self.defer(trigger=TimeDeltaTrigger(timedelta(minutes=5)), method_name="finish", kwargs={"tag": "x"})
+        self.defer(
+            trigger=TimeDeltaTrigger(timedelta(minutes=5)),
+            method_name="finish",
+            kwargs={"tag": "x"},
+            timeout=timedelta(hours=1),
+        )
 
     def finish(self, context, event=None, tag=None):
         return tag
@@ -229,8 +240,10 @@ def test_sensor_reschedules():
 
     assert result.state == TaskInstanceState.UP_FOR_RESCHEDULE
     assert result.reschedule_date > LOGICAL_DATE
+    assert result.deferral is None
 
 
+@time_machine.travel(NOW, tick=False)
 def test_deferral():
     with DAG("deferral", schedule=None):
         op = WaitThenFinish(task_id="wait")
@@ -238,9 +251,13 @@ def test_deferral():
     result = run_task(op)
 
     assert result.state == TaskInstanceState.DEFERRED
-    assert result.trigger_classpath == "airflow.providers.standard.triggers.temporal.DateTimeTrigger"
-    assert set(result.trigger_kwargs) == {"moment", "end_from_trigger"}
-    assert (result.next_method, result.next_kwargs) == ("finish", {"tag": "x"})
+    assert result.deferral == DeferralRecord(
+        classpath="airflow.providers.standard.triggers.temporal.DateTimeTrigger",
+        trigger_kwargs={"moment": NOW + timedelta(minutes=5), "end_from_trigger": False},
+        trigger_timeout=timedelta(hours=1),
+        next_method="finish",
+        next_kwargs={"tag": "x"},
+    )
 
 
 def test_outlet_events():

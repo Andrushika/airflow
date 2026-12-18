@@ -357,6 +357,7 @@ def project_server(
 
 
 def project_in_memory(result) -> dict[str, Any]:
+    deferral = result.deferral
     return {
         "state": result.state.value,
         "xcoms": result.xcoms,
@@ -365,8 +366,8 @@ def project_in_memory(result) -> dict[str, Any]:
         "rendered_fields": result.rendered_fields,
         "rendered_map_index": result.rendered_map_index,
         "variables": result.variables,
-        "trigger": (result.trigger_classpath, result.trigger_kwargs),
-        "next": (result.next_method, result.next_kwargs),
+        "trigger": (deferral.classpath, deferral.trigger_kwargs) if deferral else (None, None),
+        "next": (deferral.next_method, deferral.next_kwargs) if deferral else (None, None),
         "reschedule_date": result.reschedule_date,
         "outlet_events": sorted(
             (event.name, event.uri, json.dumps(event.extra, sort_keys=True), event.source_alias_names)

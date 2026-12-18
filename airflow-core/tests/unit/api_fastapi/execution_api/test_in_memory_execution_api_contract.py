@@ -1303,6 +1303,7 @@ def run_in_memory(build, run_values: dict[str, Any] | None = None) -> dict[str, 
     ):
         result = run_task(op, connections=connections, dag_run=dag_run, **kwargs)
     run_id = RecordedAPI.created[-1].run_context.dag_run.run_id
+    deferral = result.deferral
     return {
         "state": result.state.value,
         "xcoms": result.xcoms,
@@ -1311,9 +1312,9 @@ def run_in_memory(build, run_values: dict[str, Any] | None = None) -> dict[str, 
         "rendered_fields": result.rendered_fields,
         "rendered_map_index": result.rendered_map_index,
         "variables": result.variables,
-        "trigger": (result.trigger_classpath, result.trigger_kwargs),
-        "trigger_timeout": result.trigger_timeout,
-        "next": (result.next_method, result.next_kwargs),
+        "trigger": (deferral.classpath, deferral.trigger_kwargs) if deferral else (None, None),
+        "trigger_timeout": deferral.trigger_timeout if deferral else None,
+        "next": (deferral.next_method, deferral.next_kwargs) if deferral else (None, None),
         "reschedule_date": result.reschedule_date,
         "outlet_events": sorted(
             (

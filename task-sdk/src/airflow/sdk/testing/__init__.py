@@ -95,7 +95,14 @@ from airflow.sdk.testing._execution_api import InMemoryExecutionAPI
 if TYPE_CHECKING:
     from airflow.sdk import DAG, Asset, Connection
 
-__all__ = ["AssetEventRecord", "DagRunInputs", "TaskTestResult", "TriggeredDagRunRecord", "run_task"]
+__all__ = [
+    "AssetEventRecord",
+    "DagRunInputs",
+    "DeferralRecord",
+    "TaskTestResult",
+    "TriggeredDagRunRecord",
+    "run_task",
+]
 
 # The names airflow-core's EnvironmentVariablesBackend reads, followed by the upper-cased key.
 _VARIABLE_ENV_PREFIX = "AIRFLOW_VAR_"
@@ -154,6 +161,28 @@ class TriggeredDagRunRecord:
 
 
 @attrs.define(frozen=True)
+class DeferralRecord:
+    """
+    The deferral a task asked for, with the field names of the request the task sends Airflow.
+
+    .. note:: |experimental|
+
+    :param classpath: The class of the trigger the task deferred to.
+    :param trigger_kwargs: The keyword arguments of that trigger.
+    :param trigger_timeout: The ``timeout`` the task gave the deferral, if it gave one. When it passes
+        before the trigger fires, Airflow fails the task instance.
+    :param next_method: The method the task resumes with after the trigger fires.
+    :param next_kwargs: The keyword arguments the task resumes with.
+    """
+
+    classpath: str
+    trigger_kwargs: dict[str, Any]
+    trigger_timeout: timedelta | None
+    next_method: str
+    next_kwargs: dict[str, Any]
+
+
+@attrs.define(frozen=True)
 class TaskTestResult:
     """
     What happened when ``run_task`` ran a task.
@@ -182,12 +211,7 @@ class TaskTestResult:
         does not allow runs that a task triggers or rejects the run id, logical date or conf, or when a
         run with that run id exists from before. ``run_task`` cannot see these cases, so it records each
         request as if none of them holds.
-    :param trigger_classpath: The class of the trigger the task deferred to, if it deferred.
-    :param trigger_kwargs: The keyword arguments of that trigger.
-    :param trigger_timeout: The ``timeout`` the task gave the deferral, if it gave one. When it passes
-        before the trigger fires, Airflow fails the task instance.
-    :param next_method: The method the task resumes with after the trigger fires.
-    :param next_kwargs: The keyword arguments the task resumes with.
+    :param deferral: The deferral the task asked for, if it deferred.
     :param reschedule_date: When a sensor in reschedule mode asked to run again, if it did.
     """
 
@@ -204,11 +228,7 @@ class TaskTestResult:
     outlet_events: list[AssetEventRecord] = attrs.field(factory=list)
     variables: dict[str, str] = attrs.field(factory=dict)
     triggered_dag_runs: list[TriggeredDagRunRecord] = attrs.field(factory=list)
-    trigger_classpath: str | None = None
-    trigger_kwargs: dict[str, Any] | None = None
-    trigger_timeout: timedelta | None = None
-    next_method: str | None = None
-    next_kwargs: dict[str, Any] | None = None
+    deferral: DeferralRecord | None = None
     reschedule_date: datetime | None = None
 
 
@@ -487,9 +507,8 @@ def run_task(
     if isinstance(outcome.msg, RescheduleTask):
         return attrs.evolve(result, reschedule_date=outcome.msg.reschedule_date)
     if isinstance(outcome.msg, DeferTask):
-        return attrs.evolve(
-            result,
-            trigger_classpath=outcome.msg.classpath,
+        deferral = DeferralRecord(
+            classpath=outcome.msg.classpath,
             trigger_kwargs=cast(
                 "dict[str, Any]", deserialize(cast("dict", outcome.msg.trigger_kwargs or {}))
             ),
@@ -497,6 +516,7 @@ def run_task(
             next_method=outcome.msg.next_method,
             next_kwargs=cast("dict[str, Any]", deserialize(outcome.msg.next_kwargs or {})),
         )
+        return attrs.evolve(result, deferral=deferral)
     return result
 
 

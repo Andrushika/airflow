@@ -123,11 +123,11 @@ pushed, the exception object the task raised, the rendered template fields, the 
 the task asked to skip, the asset events the run records as ``AssetEventRecord`` objects, the
 Dag runs the task asked Airflow to create as ``TriggeredDagRunRecord`` objects, and the Variables
 after the run. Each ``AssetEventRecord`` holds the partition key of the event. That is
-the key the task gave the event, or else the partition key of the run. For a deferred task the
-result holds the trigger, the ``timeout`` the task gave the deferral and the method that resumes
-the task. ``run_task`` stops when the task defers. It does not run the trigger, and it cannot
-continue the task with the resume method. For a sensor in reschedule mode the result holds the
-time of the next poke.
+the key the task gave the event, or else the partition key of the run. For a deferred task,
+``deferral`` holds a ``DeferralRecord`` with the trigger, the ``timeout`` the task gave the deferral
+and the method that resumes the task. For any other task, ``deferral`` is ``None``. ``run_task``
+stops when the task defers. It does not run the trigger, and it cannot continue the task with the
+resume method. For a sensor in reschedule mode the result holds the time of the next poke.
 
 ``skipped_downstream`` keeps each task in the form the task sent it, because Airflow treats the
 two forms differently. For a task id, Airflow skips every task instance of that task. For a
