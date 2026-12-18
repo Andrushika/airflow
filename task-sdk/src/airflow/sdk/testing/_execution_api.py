@@ -20,10 +20,13 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any
 from urllib.parse import quote
 
 import httpx2
+from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from airflow.sdk._shared.execution_api_rules import (
     EXTERNAL_CLEAR_TARGET_XCOM_KEY,
@@ -36,8 +39,20 @@ from airflow.sdk.api.datamodels._generated import (
     ConnectionResponse,
     DagRun,
     PrevSuccessfulDagRunResponse,
+    TaskStateStorePutBody,
+    TIAwaitingInputStatePayload,
+    TIDeferredStatePayload,
+    TIEnterRunningPayload,
+    TIHeartbeatInfo,
+    TIRescheduleStatePayload,
+    TIRetryStatePayload,
     TIRunContext,
+    TISkippedDownstreamTasksStatePayload,
+    TISuccessStatePayload,
+    TITargetStatePayload,
+    TITerminalStatePayload,
     TriggerDAGRunPayload,
+    VariablePostBody,
 )
 from airflow.sdk.configuration import conf
 
@@ -46,40 +61,112 @@ _XComKey = tuple[str, str, str, str, int]
 
 _NOT_FOUND = {"detail": {"reason": "not_found"}}
 
-# The routes of the real Execution API that this server answers, as "METHOD path", with the method
-# that answers each. airflow-core's contract test fails when a real route is neither here nor in
-# REFUSED_ROUTES. The first matching entry of either table wins, so a literal path segment is listed
-# before a parameter in its place.
-ROUTES: dict[str, str] = {
-    "PATCH /task-instances/{task_instance_id}/run": "_start_task_instance",
-    "PATCH /task-instances/{task_instance_id}/state": "_accept",
-    "PUT /task-instances/{task_instance_id}/heartbeat": "_accept_heartbeat",
-    "PUT /task-instances/{task_instance_id}/rtif": "_set_rendered_fields",
-    "PATCH /task-instances/{task_instance_id}/rendered-map-index": "_set_rendered_map_index",
-    "PATCH /task-instances/{task_instance_id}/skip-downstream": "_skip_downstream",
-    "GET /task-instances/{task_instance_id}/validate-inlets-and-outlets": "_validate_assets",
-    "GET /task-instances/{task_instance_id}/previous-successful-dagrun": "_get_previous_success",
-    "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}/slice": "_get_xcom_slice",
-    "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}/item/{offset}": "_get_xcom_item",
-    "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}": "_get_xcom",
-    "HEAD /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}": "_count_xcoms",
-    "POST /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}": "_set_xcom",
-    "DELETE /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}": "_delete_xcom",
-    "GET /connections/{connection_id:path}": "_get_connection",
-    "GET /variables/keys": "_list_variable_keys",
-    "GET /variables/{variable_key:path}": "_get_variable",
-    "PUT /variables/{variable_key:path}": "_set_variable",
-    "DELETE /variables/{variable_key:path}": "_delete_variable",
-    "GET /store/ti/{task_instance_id}/{key:path}": "_get_task_state",
-    "PUT /store/ti/{task_instance_id}/{key:path}": "_set_task_state",
-    "DELETE /store/ti/{task_instance_id}/{key:path}": "_delete_task_state",
-    "DELETE /store/ti/{task_instance_id}": "_clear_task_state",
-    "POST /dag-runs/{dag_id}/{run_id}": "_trigger_dag_run",
-    "GET /task-instances/count": "_count_own_task_instances",
+_READS_PREVIOUS_ITERATION = "reads the result of the previous iteration of a task loop"
+_READS_ANOTHER_RUN = "reads an XCom of another Dag run"
+_COUNTS_OTHER_TASK_INSTANCES = "counts task instances other than those of its own mapped task in this Dag run"
+_COUNTS_UNKNOWN_EXPANSION = (
+    "counts the instances of its own mapped task, and run_task cannot work out their number from the "
+    "values the test gives"
+)
+
+_TIStateUpdate = (
+    TITerminalStatePayload
+    | TISuccessStatePayload
+    | TITargetStatePayload
+    | TIDeferredStatePayload
+    | TIRescheduleStatePayload
+    | TIAwaitingInputStatePayload
+    | TIRetryStatePayload
+)
+
+
+@dataclass(frozen=True)
+class RouteSpec:
+    handler: str
+    query: tuple[str, ...] = ()
+    refused_query: dict[str, str] = field(default_factory=dict)
+    body: Any = None
+
+    @cached_property
+    def body_adapter(self) -> TypeAdapter[Any]:
+        return TypeAdapter(self.body)
+
+
+# The routes of the real Execution API that this server answers, as "METHOD path", with the method that
+# answers each, the query parameters it answers, those it refuses with what a task that sends one does,
+# and the type of the request body. A request with any other query parameter, or with a body that its
+# type rejects, is refused. airflow-core's contract test fails when a route a task may call is neither
+# here nor in REFUSED_ROUTES, or when a query parameter or body type of a route here differs from the
+# real one. The first matching entry of either table wins, so a literal path segment is listed before a
+# parameter in its place.
+ROUTES: dict[str, RouteSpec] = {
+    "PATCH /task-instances/{task_instance_id}/run": RouteSpec(
+        "_start_task_instance", body=TIEnterRunningPayload
+    ),
+    "PATCH /task-instances/{task_instance_id}/state": RouteSpec("_accept", body=_TIStateUpdate),
+    "PUT /task-instances/{task_instance_id}/heartbeat": RouteSpec("_accept_heartbeat", body=TIHeartbeatInfo),
+    "PUT /task-instances/{task_instance_id}/rtif": RouteSpec(
+        "_set_rendered_fields", body=dict[str, JsonValue]
+    ),
+    "PATCH /task-instances/{task_instance_id}/rendered-map-index": RouteSpec(
+        "_set_rendered_map_index", body=str
+    ),
+    "PATCH /task-instances/{task_instance_id}/skip-downstream": RouteSpec(
+        "_skip_downstream", body=TISkippedDownstreamTasksStatePayload
+    ),
+    "GET /task-instances/{task_instance_id}/validate-inlets-and-outlets": RouteSpec("_validate_assets"),
+    "GET /task-instances/{task_instance_id}/previous-successful-dagrun": RouteSpec("_get_previous_success"),
+    "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}/slice": RouteSpec(
+        "_get_xcom_slice",
+        query=("start", "stop", "step"),
+        refused_query={
+            "include_prior_dates": _READS_ANOTHER_RUN,
+            "previous_iteration": _READS_PREVIOUS_ITERATION,
+        },
+    ),
+    "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}/item/{offset}": RouteSpec(
+        "_get_xcom_item", refused_query={"previous_iteration": _READS_PREVIOUS_ITERATION}
+    ),
+    "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}": RouteSpec(
+        "_get_xcom",
+        query=("map_index", "include_prior_dates"),
+        refused_query={
+            "offset": "reads a value of a mapped task by its position",
+            "previous_iteration": _READS_PREVIOUS_ITERATION,
+        },
+    ),
+    "HEAD /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}": RouteSpec(
+        "_count_xcoms",
+        refused_query={
+            "map_index": "counts the XComs of one map index",
+            "previous_iteration": _READS_PREVIOUS_ITERATION,
+        },
+    ),
+    "POST /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}": RouteSpec(
+        "_set_xcom", query=("map_index", "dag_result", "mapped_length"), body=JsonValue
+    ),
+    "DELETE /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}": RouteSpec("_delete_xcom", query=("map_index",)),
+    "GET /connections/{connection_id:path}": RouteSpec("_get_connection"),
+    "GET /variables/keys": RouteSpec("_list_variable_keys", query=("prefix", "limit", "offset")),
+    "GET /variables/{variable_key:path}": RouteSpec("_get_variable"),
+    "PUT /variables/{variable_key:path}": RouteSpec("_set_variable", body=VariablePostBody),
+    "DELETE /variables/{variable_key:path}": RouteSpec("_delete_variable"),
+    "GET /store/ti/{task_instance_id}/{key:path}": RouteSpec("_get_task_state"),
+    "PUT /store/ti/{task_instance_id}/{key:path}": RouteSpec("_set_task_state", body=TaskStateStorePutBody),
+    "DELETE /store/ti/{task_instance_id}/{key:path}": RouteSpec("_delete_task_state"),
+    "DELETE /store/ti/{task_instance_id}": RouteSpec("_clear_task_state"),
+    "POST /dag-runs/{dag_id}/{run_id}": RouteSpec("_trigger_dag_run", body=TriggerDAGRunPayload),
+    "GET /task-instances/count": RouteSpec(
+        "_count_own_task_instances",
+        query=("dag_id", "run_ids", "task_ids"),
+        refused_query=dict.fromkeys(
+            ("map_index", "task_group_id", "logical_dates", "states"), _COUNTS_OTHER_TASK_INSTANCES
+        ),
+    ),
 }
 
-# The other routes of the real Execution API, with what a task that sends the request does, which
-# completes "run_task does not support a task that ...".
+# The other routes of the real Execution API that a task's token may call, with what a task that sends
+# the request does, which completes "run_task does not support a task that ...".
 REFUSED_ROUTES: dict[str, str] = {
     "PATCH /task-instances/{task_instance_id}/dag-run-note": "sets the note of its Dag run",
     "GET /task-instances/breadcrumbs": "reads the finished task instances of a Dag run",
@@ -99,8 +186,6 @@ REFUSED_ROUTES: dict[str, str] = {
     "GET /assets/by-alias": "reads the assets of an asset alias",
     "GET /assets/by-name": "reads an asset by its name",
     "GET /assets/by-uri": "reads an asset by its URI",
-    "GET /connection-tests/{connection_test_id}/connection": "reads the connection of a connection test",
-    "PATCH /connection-tests/{connection_test_id}": "reports the result of a connection test",
     "GET /dag-runs/count": "counts runs of a Dag",
     "GET /dag-runs/previous": "reads an earlier run of a Dag",
     "GET /dag-runs/{dag_id}/previous": "reads an earlier run of a Dag",
@@ -108,31 +193,10 @@ REFUSED_ROUTES: dict[str, str] = {
     "GET /dag-runs/{dag_id}/{run_id}/state": "reads the state of a Dag run",
     "POST /dag-runs/{dag_id}/{run_id}/clear": "clears a Dag run",
     "GET /dags/{dag_id}": "reads the details of a Dag",
-    "GET /health": "checks the health of the API server",
-    "GET /health/ping": "checks the health of the API server",
     "GET /hitlDetails/{task_instance_id}": "reads the response to a request for human input",
     "PATCH /hitlDetails/{task_instance_id}": "records the response to a request for human input",
     "POST /hitlDetails/{task_instance_id}": "asks a human for input",
-    "PATCH /callbacks/{callback_id}/run": "starts a callback that an executor runs",
-    "PATCH /callbacks/{callback_id}/state": "reports the end state of a callback that an executor runs",
-    "POST /jobs": "acts as a Dag processor",
-    "GET /jobs/{job_id}/bundles": "acts as a Dag processor",
-    "POST /jobs/{job_id}/bundles/{bundle_name:path}/inventory": "acts as a Dag processor",
-    "POST /jobs/{job_id}/complete": "acts as a Dag processor",
-    "POST /jobs/{job_id}/heartbeat": "acts as a Dag processor",
-    "POST /jobs/{job_id}/parse-results": "acts as a Dag processor",
-    "POST /jobs/{job_id}/parse-token": "acts as a Dag processor",
-    "POST /jobs/{job_id}/requested-work/{kind}/claim": "acts as a Dag processor",
-    "POST /jobs/{job_id}/requested-work/{kind}/{work_id}/ack": "acts as a Dag processor",
 }
-
-_READS_PREVIOUS_ITERATION = "reads the result of the previous iteration of a task loop"
-_READS_ANOTHER_RUN = "reads an XCom of another Dag run"
-_COUNTS_OTHER_TASK_INSTANCES = "counts task instances other than those of its own mapped task in this Dag run"
-_COUNTS_UNKNOWN_EXPANSION = (
-    "counts the instances of its own mapped task, and run_task cannot work out their number from the "
-    "values the test gives"
-)
 
 _DOT_SEGMENTS = {".": "%2E", "..": "%2E%2E"}
 
@@ -151,10 +215,6 @@ def _compile_path(template: str) -> re.Pattern[str]:
             for part in re.split(r"(\{\w+(?::path)?\})", template)
         )
     )
-
-
-def _reads_previous_iteration(request: httpx2.Request) -> bool:
-    return request.url.params.get("previous_iteration", "").lower() == "true"
 
 
 def _includes_prior_dates(request: httpx2.Request) -> bool:
@@ -225,10 +285,20 @@ class InMemoryExecutionAPI:
 
     def __call__(self, request: httpx2.Request) -> httpx2.Response:
         route, match = self._match_route(request)
-        if match is not None and route in ROUTES:
-            self.answered_routes.add(route)
-            return getattr(self, ROUTES[route])(match, request)
-        return self._refuse(request, REFUSED_ROUTES.get(route))
+        if match is None or route not in ROUTES:
+            return self._refuse(request, REFUSED_ROUTES.get(route))
+        spec = ROUTES[route]
+        for name in request.url.params:
+            if name not in spec.query:
+                return self._refuse(
+                    request, spec.refused_query.get(name), f" with the query parameter {name}"
+                )
+        try:
+            spec.body_adapter.validate_json(request.content or b"null")
+        except ValidationError as e:
+            return self._refuse(request, None, f" with a body that its type rejects: {e}")
+        self.answered_routes.add(route)
+        return getattr(self, spec.handler)(match, request)
 
     def _match_route(self, request: httpx2.Request) -> tuple[str, re.Match[str] | None]:
         """Return the first real route that matches the request, or the method and path if none does."""
@@ -237,10 +307,10 @@ class InMemoryExecutionAPI:
                 return route, match
         return f"{request.method} {request.url.path}", None
 
-    def _refuse(self, request: httpx2.Request, task_action: str | None) -> httpx2.Response:
+    def _refuse(self, request: httpx2.Request, task_action: str | None, suffix: str = "") -> httpx2.Response:
         route, _ = self._match_route(request)
         if task_action is None:
-            message = f"run_task does not support the Execution API request {route}"
+            message = f"run_task does not support the Execution API request {route}{suffix}"
         else:
             message = f"run_task does not support a task that {task_action} (Execution API request: {route})"
         self.unhandled.append(message)
@@ -333,10 +403,7 @@ class InMemoryExecutionAPI:
         )
 
     def _refuse_read(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response | None:
-        """Refuse a read of XComs this server does not hold: those of another run or loop iteration."""
-        # This server has no loop, so it has no earlier iteration to read from.
-        if _reads_previous_iteration(request):
-            return self._refuse(request, _READS_PREVIOUS_ITERATION)
+        """Refuse a read of XComs this server does not hold: those of another run."""
         dag_run = self.run_context.dag_run
         if (match["dag_id"], match["run_id"]) != (dag_run.dag_id, dag_run.run_id):
             return self._refuse(request, _READS_ANOTHER_RUN)
@@ -345,9 +412,6 @@ class InMemoryExecutionAPI:
     def _get_xcom_slice(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
         if (refused := self._refuse_read(match, request)) is not None:
             return refused
-        # The server adds the values of every earlier run, also when this run has one.
-        if _includes_prior_dates(request):
-            return self._refuse(request, _READS_ANOTHER_RUN)
         selected = slice(_get_int(request, "start"), _get_int(request, "stop"), _get_int(request, "step"))
         return httpx2.Response(200, json=self._get_xcom_values(match)[selected])
 

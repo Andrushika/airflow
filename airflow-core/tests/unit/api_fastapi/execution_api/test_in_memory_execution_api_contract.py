@@ -28,13 +28,16 @@ import json
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from types import UnionType
+from typing import Annotated, Any, Union, get_args, get_origin
 from unittest import mock
 
 import pendulum
 import pytest
 import time_machine
+from fastapi.openapi.utils import get_openapi
 from fastapi.routing import APIRoute, iter_route_contexts
+from pydantic import BaseModel
 from sqlalchemy import delete, select
 from uuid6 import uuid7
 
@@ -1599,18 +1602,53 @@ def test_every_answered_route_has_a_scenario():
     assert answered == ROUTES.keys() - NOT_REACHED_IN_PROCESS
 
 
-def get_real_routes() -> set[str]:
-    return {
-        f"{method} {context.path}"
+def get_body_shape(annotation: Any) -> Any:
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        return annotation.__name__
+    if get_origin(annotation) is Annotated:
+        return get_body_shape(get_args(annotation)[0])
+    if get_origin(annotation) in (Union, UnionType):
+        return frozenset(map(get_body_shape, get_args(annotation)))
+    return annotation
+
+
+def get_task_routes() -> dict[str, tuple[set[str], Any]]:
+    contexts = [
+        context
         for context in iter_route_contexts(list(execution_api_router.routes))
         if isinstance(context.original_route, APIRoute)
-        for method in context.methods or ()
-    }
+    ]
+    paths = get_openapi(title="", version="", routes=contexts)["paths"]
+    routes = {}
+    for context in contexts:
+        token_types = getattr(context.original_route, "allowed_token_types", {"execution"})
+        for method in context.methods or ():
+            operation = paths[context.path_format][method.lower()]
+            requirements = operation.get("security", [])
+            self_scopes = {
+                scope
+                for requirement in requirements
+                for scopes in requirement.values()
+                for scope in scopes
+                if scope.endswith(":self")
+            }
+            if requirements and "execution" in token_types and self_scopes <= {"ti:self"}:
+                query = {param["name"] for param in operation.get("parameters", []) if param["in"] == "query"}
+                body = None if context.body_field is None else context.body_field.field_info.annotation
+                routes[f"{method} {context.path}"] = (query, get_body_shape(body))
+    return routes
 
 
 def test_every_real_route_is_classified():
+    task_routes = get_task_routes()
+
     assert ROUTES.keys().isdisjoint(REFUSED_ROUTES)
-    assert get_real_routes() == ROUTES.keys() | REFUSED_ROUTES.keys()
+    assert task_routes.keys() == ROUTES.keys() | REFUSED_ROUTES.keys()
+    assert all(spec.refused_query.keys().isdisjoint(spec.query) for spec in ROUTES.values())
+    assert {
+        route: ({*spec.query, *spec.refused_query}, get_body_shape(spec.body))
+        for route, spec in ROUTES.items()
+    } == {route: task_routes[route] for route in ROUTES}
 
 
 def build_api() -> InMemoryExecutionAPI:

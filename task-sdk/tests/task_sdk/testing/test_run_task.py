@@ -75,7 +75,7 @@ from airflow.sdk.serde import (
     serialize,
 )
 from airflow.sdk.testing import AssetEventRecord, TriggeredDagRunRecord, run_task
-from airflow.sdk.testing._execution_api import REFUSED_ROUTES, InMemoryExecutionAPI
+from airflow.sdk.testing._execution_api import REFUSED_ROUTES, ROUTES, InMemoryExecutionAPI
 
 from tests_common.test_utils.config import conf_vars
 
@@ -372,6 +372,63 @@ def test_request_to_an_unknown_route_is_named():
 
     assert response.status_code == 501
     assert api.unhandled == ["run_task does not support the Execution API request GET /unknown/x"]
+
+
+@pytest.mark.parametrize(
+    ("route", "name"), [(route, name) for route, spec in ROUTES.items() for name in spec.refused_query]
+)
+def test_refused_query_parameter_says_what_the_task_did(route, name):
+    method, template = route.split(" ", 1)
+    api = build_api()
+
+    response = api(
+        httpx2.Request(
+            method, f"http://in-memory.invalid.{re.sub(r'{[^}]+}', 'x', template)}", params={name: "1"}
+        )
+    )
+
+    assert response.status_code == 501
+    assert api.unhandled == [
+        f"run_task does not support a task that {ROUTES[route].refused_query[name]} "
+        f"(Execution API request: {route})"
+    ]
+
+
+def test_undeclared_query_parameter_is_refused():
+    api = build_api()
+
+    response = api(httpx2.Request("GET", "http://in-memory.invalid./variables/a?version=2"))
+
+    assert response.status_code == 501
+    assert api.unhandled == [
+        "run_task does not support the Execution API request GET /variables/{variable_key:path} "
+        "with the query parameter version"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body", "route"),
+    [
+        pytest.param(
+            "PATCH",
+            "/task-instances/x/state",
+            {"state": "success", "end_date": "2026-03-05T00:00:00Z", "reason": "done"},
+            "PATCH /task-instances/{task_instance_id}/state",
+            id="unknown-field",
+        ),
+        pytest.param("GET", "/variables/a", {"key": "a"}, "GET /variables/{variable_key:path}", id="no-body"),
+    ],
+)
+def test_body_its_type_rejects_is_refused(method, path, body, route):
+    api = build_api()
+
+    response = api(httpx2.Request(method, f"http://in-memory.invalid.{path}", json=body))
+
+    assert response.status_code == 501
+    assert len(api.unhandled) == 1
+    assert api.unhandled[0].startswith(
+        f"run_task does not support the Execution API request {route} with a body that its type rejects: "
+    )
 
 
 @pytest.mark.parametrize(
