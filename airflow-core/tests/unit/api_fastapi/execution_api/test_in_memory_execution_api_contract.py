@@ -32,6 +32,7 @@ from types import UnionType
 from typing import Annotated, Any, Union, get_args, get_origin
 from unittest import mock
 
+import attrs
 import pendulum
 import pytest
 import time_machine
@@ -91,7 +92,7 @@ from airflow.sdk.definitions.timetables.trigger import (
 from airflow.sdk.exceptions import AirflowSkipException, DownstreamTasksSkipped, ParamValidationError
 from airflow.sdk.execution_time.xcom import XCom
 from airflow.sdk.serde import deserialize
-from airflow.sdk.testing import run_task
+from airflow.sdk.testing import DagRunInputs, run_task
 from airflow.sdk.testing._execution_api import REFUSED_ROUTES, ROUTES, InMemoryExecutionAPI
 from airflow.utils.state import TaskInstanceState
 
@@ -102,6 +103,7 @@ pytestmark = pytest.mark.db_test
 
 LOGICAL_DATE = datetime(2026, 3, 5, tzinfo=UTC)
 NOW = datetime(2026, 3, 5, 8, 30, tzinfo=UTC)
+DEFAULT_DAG_RUN = DagRunInputs(logical_date=LOGICAL_DATE)
 
 
 class Wait(BaseOperator):
@@ -134,7 +136,7 @@ def run_details():
         ]
 
     return read(), {
-        "conf": {"limit": 99},
+        "dag_run": DagRunInputs(logical_date=LOGICAL_DATE, conf={"limit": 99}),
         "variables": {"table": "orders"},
         "connections": {"warehouse": "wh"},
     }
@@ -964,13 +966,15 @@ def read_scheduled_run():
             dag_run.data_interval_end.isoformat(),
         ]
 
-    return read(), {"run_type": "scheduled", "logical_date": LOGICAL_DATE - timedelta(hours=6)}
+    return read(), {
+        "dag_run": DagRunInputs(run_type="scheduled", logical_date=LOGICAL_DATE - timedelta(hours=6))
+    }
 
 
 def latest_only_in_scheduled_run():
     op = LatestOnlyOperator(task_id="latest_only")
     op >> EmptyOperator(task_id="after")
-    return op, {"run_type": "scheduled"}
+    return op, {"dag_run": DagRunInputs(run_type="scheduled", logical_date=LOGICAL_DATE)}
 
 
 def read_partition_key():
@@ -978,7 +982,7 @@ def read_partition_key():
     def read(dag_run, partition_key):
         return [dag_run.partition_key, partition_key]
 
-    return read(), {"logical_date": None, "partition_key": "2026-03-05T00:00:00"}
+    return read(), {"dag_run": DagRunInputs(logical_date=None, partition_key="2026-03-05T00:00:00")}
 
 
 def emit_partitioned_asset_events():
@@ -993,7 +997,7 @@ def emit_partitioned_asset_events():
         outlet_events[totals].extra = {"rows": 3}
         outlet_events[alias].add(Asset("s3://bucket/partition-moved"))
 
-    return publish(), {"logical_date": None, "partition_key": "2026-03-05T00:00:00"}
+    return publish(), {"dag_run": DagRunInputs(logical_date=None, partition_key="2026-03-05T00:00:00")}
 
 
 def read_triggered_data_interval():
@@ -1256,7 +1260,7 @@ SCENARIOS = [
 
 
 def get_run_values(dag_run) -> dict[str, Any]:
-    """Return the dates, type and partition key of a real run, as ``run_task`` takes them."""
+    """Return the dates, type and partition key of a real run, as ``DagRunInputs`` takes them."""
     start, end = dag_run.data_interval_start, dag_run.data_interval_end
     return {
         "logical_date": dag_run.logical_date,
@@ -1292,13 +1296,12 @@ def run_in_memory(build, run_values: dict[str, Any] | None = None) -> dict[str, 
         SDKConnection(conn_id=conn_id, conn_type="postgres", host=host)
         for conn_id, host in kwargs.pop("connections", {}).items()
     ]
+    dag_run = attrs.evolve(kwargs.pop("dag_run", DEFAULT_DAG_RUN), **(run_values or {}))
     with (
         time_machine.travel(NOW, tick=False),
         mock.patch("airflow.sdk.testing.InMemoryExecutionAPI", new=RecordedAPI),
     ):
-        result = run_task(
-            op, connections=connections, **{"logical_date": LOGICAL_DATE, **kwargs, **(run_values or {})}
-        )
+        result = run_task(op, connections=connections, dag_run=dag_run, **kwargs)
     run_id = RecordedAPI.created[-1].run_context.dag_run.run_id
     return {
         "state": result.state.value,
@@ -1365,9 +1368,10 @@ def create_server_run(build, dag_maker, session, dag_file: Path, run_on_worker):
         )
         previous.start_date, previous.end_date = earlier["start_date"], earlier["end_date"]
         session.merge(previous)
-    logical_date = kwargs.get("logical_date", LOGICAL_DATE)
-    run_kwargs: dict[str, Any] = {"partition_key": kwargs.get("partition_key")}
-    if run_type := kwargs.get("run_type"):
+    inputs = kwargs.get("dag_run", DEFAULT_DAG_RUN)
+    logical_date = inputs.logical_date
+    run_kwargs: dict[str, Any] = {"partition_key": inputs.partition_key}
+    if run_type := inputs.run_type:
         run_kwargs["run_type"] = run_type
     if build in TRIGGERED:
         body = TriggerDAGRunPostBody(logical_date=logical_date, run_after=NOW)
@@ -1388,7 +1392,7 @@ def create_server_run(build, dag_maker, session, dag_file: Path, run_on_worker):
             if info.logical_date == logical_date
         )
         run_kwargs.update(data_interval=info.data_interval, run_after=info.run_after)
-    dag_run = dag_maker.create_dagrun(logical_date=logical_date, conf=kwargs.get("conf"), **run_kwargs)
+    dag_run = dag_maker.create_dagrun(logical_date=logical_date, conf=inputs.conf, **run_kwargs)
     tis = {(ti.task_id, ti.map_index): ti for ti in dag_run.get_task_instances(session=session)}
 
     def get_ti(task_id: str, map_index: int):
@@ -1546,7 +1550,7 @@ def test_conf_the_params_refuse_is_refused_in_memory(conf_overrides_params, dag_
         conf_vars({("core", "dag_run_conf_overrides_params"): conf_overrides_params}),
         pytest.raises(ParamValidationError) as in_memory,
     ):
-        run_task(op, conf=conf, logical_date=LOGICAL_DATE)
+        run_task(op, dag_run=DagRunInputs(conf=conf, logical_date=LOGICAL_DATE))
 
     assert (type(in_memory.value), str(in_memory.value)) == (type(server.value), str(server.value))
 
@@ -1619,7 +1623,7 @@ def test_read_of_another_run_is_refused_in_memory(
     server_run = run_on_server(op.operator, dag_run, ti, session, dag_file, run_on_worker)
     assert server_run["xcoms"] == {XCOM_RETURN_KEY: server}
     with pytest.raises(NotImplementedError) as refused:
-        run_task(in_memory_op, upstream={"push": this_run}, logical_date=LOGICAL_DATE)
+        run_task(in_memory_op, upstream={"push": this_run}, dag_run=DagRunInputs(logical_date=LOGICAL_DATE))
     assert str(refused.value) == (
         f"run_task does not support a task that reads an XCom of another Dag run (Execution API request: {route})"
     )

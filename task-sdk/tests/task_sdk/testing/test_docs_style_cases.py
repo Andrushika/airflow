@@ -28,7 +28,7 @@ from airflow.providers.standard.operators.bash import BashOperator
 from airflow.providers.standard.operators.python import PythonOperator
 from airflow.sdk import DAG, TaskInstanceState, task
 from airflow.sdk.execution_time.task_runner import RuntimeTaskInstance
-from airflow.sdk.testing import run_task
+from airflow.sdk.testing import DagRunInputs, run_task
 
 LOGICAL_DATE = datetime(2021, 9, 13, tzinfo=UTC)
 
@@ -44,7 +44,7 @@ def test_ds_without_a_logical_date():
     op.render_template_fields(context={"ds": "2021-09-13"})
     assert op.bash_command == "echo 2021-09-13"
 
-    result = run_task(build_echo_dag().get_task("echo"), logical_date=None)
+    result = run_task(build_echo_dag().get_task("echo"), dag_run=DagRunInputs(logical_date=None))
 
     assert result.state == TaskInstanceState.FAILED
     assert isinstance(result.exception, jinja2.UndefinedError)
@@ -63,7 +63,9 @@ def test_execution_date_in_context():
     op = build_partition_dag().get_task("partition")
     assert op.execute(context={"execution_date": LOGICAL_DATE}) == "20210913"
 
-    result = run_task(build_partition_dag().get_task("partition"), logical_date=LOGICAL_DATE)
+    result = run_task(
+        build_partition_dag().get_task("partition"), dag_run=DagRunInputs(logical_date=LOGICAL_DATE)
+    )
 
     assert result.state == TaskInstanceState.FAILED
     assert isinstance(result.exception, KeyError)

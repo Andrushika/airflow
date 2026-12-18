@@ -62,7 +62,7 @@ from airflow.sdk import BaseSensorOperator, Connection as SDKConnection
 from airflow.sdk.api.datamodels._generated import TaskInstance as TIModel
 from airflow.sdk.definitions.mappedoperator import MappedOperator
 from airflow.sdk.serde import deserialize
-from airflow.sdk.testing import run_task
+from airflow.sdk.testing import DagRunInputs, run_task
 from airflow.secrets.environment_variables import EnvironmentVariablesBackend
 from airflow.utils.state import DagRunState, TaskInstanceState
 from airflow.utils.types import DagRunTriggeredByType, DagRunType
@@ -377,21 +377,20 @@ def project_in_memory(result) -> dict[str, Any]:
 
 def run_in_memory(operator: Any, dag_run: DagRunModel, *, map_index: int, **kwargs):
     start, end = dag_run.data_interval_start, dag_run.data_interval_end
-    kwargs = {
+    run_values: dict[str, Any] = {
         "logical_date": dag_run.logical_date,
         "data_interval": None if start is None else (start, end),
         "run_after": dag_run.run_after,
         "conf": dag_run.conf or None,
         "run_type": DagRunType(dag_run.run_type).value,
         "partition_key": dag_run.partition_key,
-        "map_index": map_index,
-        "connections": get_environment_connections(),
-        **kwargs,
     }
+    kwargs = {"map_index": map_index, "connections": get_environment_connections(), **kwargs}
     with set_same_conditions(operator):
         try:
+            inputs = DagRunInputs(**run_values)
             with stop_if_blocked():
-                return project_in_memory(run_task(operator, **kwargs))
+                return project_in_memory(run_task(operator, dag_run=inputs, **kwargs))
         except BaseException as e:
             return {"run_task raised": describe_error(e)}
 

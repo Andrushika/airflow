@@ -1239,7 +1239,7 @@ class _DBFreeVenvRun:
         from airflow.sdk import DAG
 
         # Not at module level: Task SDK releases before this function was added do not have the module.
-        from airflow.sdk.testing import run_task
+        from airflow.sdk.testing import DagRunInputs, run_task
 
         # Fresh DAG per run, carrying template_searchpath so templated fields
         # (e.g. requirements="requirements.txt") resolve like the DB path's dag_maker.
@@ -1251,7 +1251,7 @@ class _DBFreeVenvRun:
         )
         with dag:
             task = self.opcls(task_id=self.task_id, python_callable=fn, **self.default_kwargs(**kwargs))
-        return task, run_task(task, logical_date=self.default_date)
+        return task, run_task(task, dag_run=DagRunInputs(logical_date=self.default_date))
 
     def run_as_task(self, fn, return_ti=False, **kwargs):
         task, result = self._run_dbfree(fn, **kwargs)

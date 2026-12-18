@@ -345,6 +345,8 @@ See :ref:`sdk-testing-tasks` for what a test gives, what it can assert and what 
 
 .. autoapifunction:: airflow.sdk.testing.run_task
 
+.. autoapiclass:: airflow.sdk.testing.DagRunInputs
+
 .. autoapiclass:: airflow.sdk.testing.TaskTestResult
 
 .. autoapiclass:: airflow.sdk.testing.AssetEventRecord

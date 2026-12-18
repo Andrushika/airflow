@@ -74,7 +74,7 @@ from airflow.sdk.serde import (
     deserialize,
     serialize,
 )
-from airflow.sdk.testing import AssetEventRecord, TriggeredDagRunRecord, run_task
+from airflow.sdk.testing import AssetEventRecord, DagRunInputs, TriggeredDagRunRecord, run_task
 from airflow.sdk.testing._execution_api import REFUSED_ROUTES, ROUTES, InMemoryExecutionAPI
 
 from tests_common.test_utils.config import conf_vars
@@ -96,7 +96,7 @@ def run_details():
     def read(ti, dag_run, ds):
         return [ds, dag_run.conf, ti.try_number, ti.map_index]
 
-    return read(), {"logical_date": LOGICAL_DATE, "conf": {"limit": 99}, "try_number": 2}
+    return read(), {"dag_run": DagRunInputs(logical_date=LOGICAL_DATE, conf={"limit": 99}), "try_number": 2}
 
 
 def mapped_over_upstream():
@@ -165,7 +165,9 @@ def triggering_asset_events():
             [event.extra for event in events],
         ]
 
-    return read(), {"triggering_asset_events": {Asset("s3://in"): [{"rows": 1}, {"rows": 2}]}}
+    return read(), {
+        "dag_run": DagRunInputs(triggering_asset_events={Asset("s3://in"): [{"rows": 1}, {"rows": 2}]})
+    }
 
 
 def refused_request_caught():
@@ -223,7 +225,7 @@ def test_sensor_reschedules():
     with DAG("sensor", schedule=None):
         op = PythonSensor(task_id="not_yet", python_callable=lambda: False, mode="reschedule")
 
-    result = run_task(op, logical_date=LOGICAL_DATE)
+    result = run_task(op, dag_run=DagRunInputs(logical_date=LOGICAL_DATE))
 
     assert result.state == TaskInstanceState.UP_FOR_RESCHEDULE
     assert result.reschedule_date > LOGICAL_DATE
@@ -301,7 +303,7 @@ def test_triggered_dag_run_is_recorded(kwargs, state, expected):
     with DAG("caller", schedule=None, params={"region": "eu"}):
         op = TriggerDagRunOperator(task_id="trigger", trigger_dag_id="load_{{ params.region }}", **kwargs)
 
-    result = run_task(op, logical_date=LOGICAL_DATE)
+    result = run_task(op, dag_run=DagRunInputs(logical_date=LOGICAL_DATE))
 
     assert (result.state, result.triggered_dag_runs) == (state, [expected])
     assert result.xcoms["trigger_run_id"] == expected.run_id
@@ -373,7 +375,7 @@ def test_unsupported_request_says_what_the_task_did(build, message):
         op = build()
 
     with pytest.raises(NotImplementedError) as refused:
-        run_task(op, logical_date=LOGICAL_DATE)
+        run_task(op, dag_run=DagRunInputs(logical_date=LOGICAL_DATE))
 
     assert str(refused.value) == message
 
@@ -529,7 +531,10 @@ def test_rendered_fields():
     with DAG("rendered", schedule=None):
         op = BashOperator(task_id="echo", bash_command="echo {{ ds }}")
 
-    assert run_task(op, logical_date=LOGICAL_DATE).rendered_fields["bash_command"] == "echo 2026-03-05"
+    assert (
+        run_task(op, dag_run=DagRunInputs(logical_date=LOGICAL_DATE)).rendered_fields["bash_command"]
+        == "echo 2026-03-05"
+    )
 
 
 def test_rendered_map_index():
@@ -998,7 +1003,7 @@ def test_data_interval(schedule, kwargs, expected):
     with DAG("data_interval", schedule=schedule):
         op = task(read_data_interval)()
 
-    assert run_task(op, logical_date=LOGICAL_DATE, **kwargs).return_value == expected
+    assert run_task(op, dag_run=DagRunInputs(logical_date=LOGICAL_DATE, **kwargs)).return_value == expected
 
 
 # The default config, which the unit test config changes.
@@ -1021,19 +1026,22 @@ class OwnCronTriggerTimetable(CronTriggerTimetable):
         pytest.param(
             CronDataIntervalTimetable("0 0 * * *", timezone="UTC"),
             {},
-            r"interval of a CronDataIntervalTimetable: only airflow-core computes it\. Pass data_interval",
+            r"interval of a CronDataIntervalTimetable: only airflow-core computes it\. "
+            r"Pass data_interval=\(start, end\) to DagRunInputs\.$",
             id="cron-data-interval",
         ),
         pytest.param(
             OwnCronTriggerTimetable("0 0 * * *", timezone="UTC"),
             {},
-            r"interval of a OwnCronTriggerTimetable: only airflow-core computes it\. Pass data_interval",
+            r"interval of a OwnCronTriggerTimetable: only airflow-core computes it\. "
+            r"Pass data_interval=\(start, end\) to DagRunInputs\.$",
             id="subclass",
         ),
         pytest.param(
             CronTriggerTimetable("0 0 * * *", timezone="UTC"),
             {"run_type": "scheduled"},
-            r"manual run only, not of a 'scheduled' run\. Pass data_interval",
+            r"manual run only, not of a 'scheduled' run\. "
+            r"Pass data_interval=\(start, end\) to DagRunInputs\.$",
             id="scheduled-run",
         ),
     ],
@@ -1043,7 +1051,7 @@ def test_data_interval_run_task_cannot_work_out_is_required(schedule, kwargs, ma
         op = task(read_data_interval)()
 
     with pytest.raises(ValueError, match=match):
-        run_task(op, logical_date=LOGICAL_DATE, **kwargs)
+        run_task(op, dag_run=DagRunInputs(logical_date=LOGICAL_DATE, **kwargs))
 
 
 def test_run_without_logical_date_has_no_data_interval():
@@ -1055,7 +1063,7 @@ def test_run_without_logical_date_has_no_data_interval():
 
         op = read()
 
-    assert run_task(op, logical_date=None).return_value == [None, None]
+    assert run_task(op, dag_run=DagRunInputs(logical_date=None)).return_value == [None, None]
 
 
 def test_run_details_the_task_sees():
@@ -1192,7 +1200,7 @@ def test_recorded_event_has_its_partition_key():
 
         op = publish()
 
-    result = run_task(op, partition_key="2026-03-05")
+    result = run_task(op, dag_run=DagRunInputs(partition_key="2026-03-05"))
 
     assert sorted((e.name, e.partition_key, e.source_alias_names) for e in result.outlet_events) == [
         ("s3://bucket/moved", "2026-03-05", ("mover",)),
@@ -1392,13 +1400,6 @@ def build_stub():
             ValueError,
             "more than one connection",
             id="connection-twice",
-        ),
-        pytest.param(
-            build_plain,
-            {"triggering_asset_events": {Asset("s3://in"): []}},
-            ValueError,
-            "no event for",
-            id="asset-without-event",
         ),
         pytest.param(
             build_with_asset_reference, {}, NotImplementedError, "asset reference", id="asset-reference"
@@ -1981,7 +1982,7 @@ def test_dates_in_another_zone_reach_the_task_in_utc():
 
     result = run_task(
         op,
-        logical_date=datetime(2026, 1, 2, 1, 0, tzinfo=taipei),
+        dag_run=DagRunInputs(logical_date=datetime(2026, 1, 2, 1, 0, tzinfo=taipei)),
         previous_success={"start_date": datetime(2026, 1, 1, 1, 0, tzinfo=taipei)},
     )
 
@@ -2035,7 +2036,7 @@ def test_conf_of_one_call_does_not_reach_the_next():
 
         op = read()
 
-    assert run_task(op, conf={"n": 42}).return_value == 42
+    assert run_task(op, dag_run=DagRunInputs(conf={"n": 42})).return_value == 42
     assert run_task(op).return_value == 1
 
 
@@ -2083,20 +2084,7 @@ def test_conf_is_checked_against_the_dag_params():
         op = read()
 
     with pytest.raises(ParamValidationError):
-        run_task(op, conf={"batch": "large"})
-
-
-def test_run_with_no_logical_date_takes_no_data_interval():
-    with DAG("no_interval", schedule=None):
-
-        @task
-        def noop():
-            return None
-
-        op = noop()
-
-    with pytest.raises(ValueError, match="no logical date has no data interval"):
-        run_task(op, logical_date=None, data_interval=(LOGICAL_DATE, LOGICAL_DATE))
+        run_task(op, dag_run=DagRunInputs(conf={"batch": "large"}))
 
 
 @time_machine.travel(datetime(2026, 3, 5, 8, 30, tzinfo=UTC), tick=False)
@@ -2109,7 +2097,7 @@ def test_manual_run_for_an_earlier_date_runs_now():
 
         op = read()
 
-    result = run_task(op, logical_date=datetime(2025, 1, 1, tzinfo=UTC))
+    result = run_task(op, dag_run=DagRunInputs(logical_date=datetime(2025, 1, 1, tzinfo=UTC)))
 
     assert result.return_value == ["2026-03-05T08:30:00+00:00", "manual__2026-03-05T08:30:00+00:00"]
 
@@ -2215,41 +2203,56 @@ CRON_WITH_INTERVAL = CronTriggerTimetable("0 0 * * *", timezone="UTC", interval=
 
 
 @pytest.mark.parametrize(
-    ("schedule", "kwargs", "expected"),
+    ("schedule", "dag_run", "expected"),
     [
         pytest.param(
             None,
-            {"logical_date": LOGICAL_DATE},
+            DagRunInputs(logical_date=LOGICAL_DATE),
             ["manual", "manual", "2026-03-05T00:00:00+00:00", "2026-03-05T08:30:00+00:00"]
             + ["2026-03-05T00:00:00+00:00"] * 2,
             id="manual-by-default",
         ),
         pytest.param(
             CRON_WITH_INTERVAL,
-            {
-                "run_type": "scheduled",
-                "logical_date": LOGICAL_DATE,
-                "data_interval": (LOGICAL_DATE, LOGICAL_DATE + timedelta(hours=6)),
-                "run_after": LOGICAL_DATE + timedelta(hours=6),
-            },
+            DagRunInputs(
+                run_type="scheduled",
+                logical_date=LOGICAL_DATE,
+                data_interval=(LOGICAL_DATE, LOGICAL_DATE + timedelta(hours=6)),
+                run_after=LOGICAL_DATE + timedelta(hours=6),
+            ),
             ["scheduled", "scheduled", "2026-03-05T00:00:00+00:00", "2026-03-05T06:00:00+00:00"]
             + ["2026-03-05T00:00:00+00:00", "2026-03-05T06:00:00+00:00"],
             id="scheduled-given",
         ),
         pytest.param(
             [Asset("s3://in")],
-            {"triggering_asset_events": {Asset("s3://in"): [{}]}},
+            DagRunInputs(triggering_asset_events={Asset("s3://in"): [{}]}),
             ["asset_triggered", "asset_triggered", None, "2026-03-05T08:30:00+00:00", None, None],
             id="asset-triggered-by-default",
         ),
     ],
 )
 @time_machine.travel(NOW, tick=False)
-def test_run_type(schedule, kwargs, expected):
+def test_run_type(schedule, dag_run, expected):
     with DAG("run_type", schedule=schedule):
         op = task(read_run)()
 
-    assert run_task(op, **kwargs).return_value == expected
+    assert run_task(op, dag_run=dag_run).return_value == expected
+
+
+def test_one_dag_run_inputs_resolves_now_at_each_call():
+    with DAG("now", schedule=None):
+        op = task(read_run)()
+    dag_run = DagRunInputs()
+
+    with time_machine.travel(NOW, tick=False):
+        first = run_task(op, dag_run=dag_run).return_value
+        not_given = run_task(op).return_value
+    with time_machine.travel(NOW + timedelta(days=1), tick=False):
+        second = run_task(op, dag_run=dag_run).return_value
+
+    assert first == not_given == ["manual", "manual"] + ["2026-03-05T08:30:00+00:00"] * 4
+    assert second == ["manual", "manual"] + ["2026-03-06T08:30:00+00:00"] * 4
 
 
 @time_machine.travel(NOW, tick=False)
@@ -2267,21 +2270,43 @@ def test_scheduled_run_of_an_asset_gated_dag_has_events():
 
     result = run_task(
         op,
-        run_type="scheduled",
-        logical_date=LOGICAL_DATE,
-        data_interval=(LOGICAL_DATE, LOGICAL_DATE),
-        triggering_asset_events={Asset("s3://in"): [{"rows": 1}]},
+        dag_run=DagRunInputs(
+            run_type="scheduled",
+            logical_date=LOGICAL_DATE,
+            data_interval=(LOGICAL_DATE, LOGICAL_DATE),
+            triggering_asset_events={Asset("s3://in"): [{"rows": 1}]},
+        ),
     )
 
     assert result.return_value == ["scheduled", [{"rows": 1}]]
 
 
-def test_asset_triggered_run_without_events_is_rejected():
-    with DAG("run_type", schedule=None):
-        op = task(read_run)()
-
-    with pytest.raises(ValueError, match="needs triggering_asset_events"):
-        run_task(op, run_type="asset_triggered")
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        pytest.param(
+            {"triggering_asset_events": {Asset("s3://in"): []}}, "no event for", id="asset-without-event"
+        ),
+        pytest.param({"run_type": "asset_triggered"}, "needs triggering_asset_events", id="no-events"),
+        pytest.param(
+            {"logical_date": None, "data_interval": (LOGICAL_DATE, LOGICAL_DATE)},
+            "no logical date has no data interval",
+            id="interval-without-logical-date",
+        ),
+        pytest.param(
+            {
+                "triggering_asset_events": {Asset("s3://in"): [{}]},
+                "data_interval": (LOGICAL_DATE, LOGICAL_DATE),
+            },
+            "no logical date has no data interval",
+            id="interval-of-an-asset-triggered-run",
+        ),
+        pytest.param({"run_type": "daily"}, "'daily' is not a valid DagRunType", id="unknown-run-type"),
+    ],
+)
+def test_dag_run_inputs_of_a_run_airflow_cannot_create_are_rejected_when_built(kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        DagRunInputs(**kwargs)
 
 
 @pytest.mark.parametrize(
@@ -2301,6 +2326,6 @@ def test_partition_key_reaches_the_task_as_given(schedule):
 
         op = read()
 
-    result = run_task(op, logical_date=None, partition_key="2026-03-05T00:00:00")
+    result = run_task(op, dag_run=DagRunInputs(logical_date=None, partition_key="2026-03-05T00:00:00"))
 
     assert result.return_value == ["2026-03-05T00:00:00", "2026-03-05T00:00:00"]

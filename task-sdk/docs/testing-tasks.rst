@@ -82,30 +82,38 @@ What the test gives
   ``AIRFLOW_VAR_*`` or ``AIRFLOW_CONN_*`` environment variable holds that value, ``run_task``
   raises ``ValueError`` after the run. It also raises when the task used a default instead.
   The message names the environment variable. Give the value in ``variables`` or ``connections``.
-* ``conf``, ``map_index`` and ``try_number``: the run and the task instance. To test a retry, call
-  ``run_task`` again with the next ``try_number``. Each call starts from nothing: the task state
+* ``map_index`` and ``try_number``: the task instance. To test a retry, call ``run_task`` again
+  with the next ``try_number``. Each call starts from nothing: the task state
   store and the XComs of an earlier try are not carried over. ``run_task`` can know the number of
   instances of a mapped task. Then a ``map_index`` outside that number makes ``run_task`` raise
   ``ValueError`` before the run.
-* ``logical_date``, ``data_interval`` and ``run_after``: the dates of the run. If the data interval
-  is not given, a manual run gets the interval Airflow gives a run triggered with that logical
-  date. ``run_task`` computes it with the rule it shares with airflow-core. This covers no
-  schedule, a cron string with the default config, a ``timedelta``, ``@once``, ``@continuous``,
-  assets, events and the trigger timetables. Give the data interval for a
-  ``CronDataIntervalTimetable`` (a cron string with ``[scheduler] create_cron_data_intervals``
-  on), for a custom timetable, and for a scheduled or backfill run of a Dag with a schedule.
-  Otherwise ``run_task`` raises ``ValueError``. ``run_after`` is now if not given.
 * ``previous_success``: the latest earlier run of the Dag that succeeded, for templates such as
   ``prev_data_interval_end_success``.
-* ``triggering_asset_events``: the asset events that triggered the run.
-* ``run_type``: ``manual``, ``scheduled``, ``backfill`` or ``asset_triggered``. If not given, the
-  run is ``asset_triggered`` when ``triggering_asset_events`` is given, else ``manual``. A task
-  that checks the run type, such as ``LatestOnlyOperator``, sees the type given. For a scheduled
-  run, give the dates the scheduler gives it. An asset-triggered run needs
-  ``triggering_asset_events``.
-* ``partition_key``: the partition key of the run, passed to the task as given. airflow-core
-  checks it when it creates a real run; ``run_task`` does not. The run's ``partition_date`` is not
-  set, because only airflow-core decodes it from the key.
+* ``dag_run``: the Dag run, as a ``DagRunInputs``. Without it, the run is ``DagRunInputs()``: a
+  manual run whose logical date and ``run_after`` are now. ``DagRunInputs`` checks its values
+  against each other when it is built. For example, ``DagRunInputs(run_type="asset_triggered")``
+  raises ``ValueError``, because an asset-triggered run needs ``triggering_asset_events``. A date
+  it does not give is resolved each time ``run_task`` is called, so one ``DagRunInputs`` can serve
+  many calls. It takes:
+
+  * ``conf``: the ``conf`` of the run.
+  * ``logical_date``, ``data_interval`` and ``run_after``: the dates of the run. If the data interval
+    is not given, a manual run gets the interval Airflow gives a run triggered with that logical
+    date. ``run_task`` computes it with the rule it shares with airflow-core. This covers no
+    schedule, a cron string with the default config, a ``timedelta``, ``@once``, ``@continuous``,
+    assets, events and the trigger timetables. Give the data interval for a
+    ``CronDataIntervalTimetable`` (a cron string with ``[scheduler] create_cron_data_intervals``
+    on), for a custom timetable, and for a scheduled or backfill run of a Dag with a schedule.
+    Otherwise ``run_task`` raises ``ValueError``. ``run_after`` is now if not given.
+  * ``triggering_asset_events``: the asset events that triggered the run.
+  * ``run_type``: ``manual``, ``scheduled``, ``backfill`` or ``asset_triggered``. If not given, the
+    run is ``asset_triggered`` when ``triggering_asset_events`` is given, else ``manual``. A task
+    that checks the run type, such as ``LatestOnlyOperator``, sees the type given. For a scheduled
+    run, give the dates the scheduler gives it. An asset-triggered run needs
+    ``triggering_asset_events``.
+  * ``partition_key``: the partition key of the run, passed to the task as given. airflow-core
+    checks it when it creates a real run; ``run_task`` does not. The run's ``partition_date`` is not
+    set, because only airflow-core decodes it from the key.
 
 What the test can assert
 ------------------------
@@ -157,7 +165,7 @@ end state of the task.
 
     from airflow.providers.standard.operators.trigger_dagrun import TriggerDagRunOperator
     from airflow.sdk import DAG
-    from airflow.sdk.testing import run_task
+    from airflow.sdk.testing import DagRunInputs, run_task
 
 
     def test_trigger_load():
@@ -169,7 +177,7 @@ end state of the task.
                 conf={"day": "{{ ds }}"},
             )
 
-        result = run_task(trigger, logical_date=datetime(2026, 3, 5, tzinfo=UTC))
+        result = run_task(trigger, dag_run=DagRunInputs(logical_date=datetime(2026, 3, 5, tzinfo=UTC)))
 
         [run] = result.triggered_dag_runs
         assert (run.dag_id, run.run_id, run.conf) == ("load", "load_2026-03-05", {"day": "2026-03-05"})
