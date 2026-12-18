@@ -260,6 +260,23 @@ What a passing test does not prove
   does not check that an upstream task returns or stores them. For example, an upstream task with
   ``do_xcom_push=False`` stores no return value in a real run. Test the upstream task in its own test.
 
+In these cases the task or the test sees something other than in a real run, and ``run_task`` raises
+no error:
+
+* Asset aliases: in a real run, a triggering asset event that came through an asset alias puts an
+  ``AssetAlias`` key in ``triggering_asset_events`` as well as the ``Asset`` key. In ``run_task``
+  the task sees only the ``Asset`` key.
+* Listeners: a real task process calls the ``on_starting`` hook of each listener before the task
+  runs. ``run_task`` does not, and neither does ``dag.test()``. A listener sees the task start
+  running, end and stop, with no ``on_starting`` call first.
+* Notifiers: a ``BaseNotifier`` renders its template fields on itself. A real run parses the Dag
+  again, so each run renders its own values. When a test runs the same task object twice, the
+  notifier of the second run keeps the fields the first run rendered. For example, a message
+  ``"{{ ds }}"`` gives the date of the first run both times.
+* ``expand`` over ``.map()`` of an upstream value: ``ti.expanded_ti_count`` is ``None`` in
+  ``run_task``. In a real run it is the number of instances, such as 3 for an upstream value of
+  three items.
+
 ``run_task`` answers some requests of the task on an assumption, and a test that passes says
 nothing about a case where the assumption is false. Each item names the request and what
 ``run_task`` assumes:
