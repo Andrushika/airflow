@@ -1586,7 +1586,8 @@ def pull_from_other_run(ti):
 
 
 def pull_every_prior_date(ti):
-    return ti.xcom_pull(task_ids="push", include_prior_dates=True)
+    # The server leaves the order of the values of different runs to the database.
+    return sorted(ti.xcom_pull(task_ids="push", include_prior_dates=True))
 
 
 def pull_prior_date_not_in_this_run(ti):
