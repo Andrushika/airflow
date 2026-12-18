@@ -1337,6 +1337,13 @@ def build_stub():
             id="upstream-in-mapped-group-not-a-list",
         ),
         pytest.param(
+            build_consumer,
+            {"upstream": {"one": 1, "each": [1]}},
+            ValueError,
+            "'each' expands to 2 task instances, so upstream takes 2 return values for it, got 1",
+            id="mapped-upstream-of-another-length",
+        ),
+        pytest.param(
             build_plain, {"variables": {"cfg": {"a": 1}}}, TypeError, "Variables hold text", id="variable"
         ),
         pytest.param(
@@ -1447,6 +1454,18 @@ def build_reader_of_two():
     return combine(first(), second())
 
 
+def build_reader_of_another_key():
+    @task
+    def push():
+        return None
+
+    @task
+    def read(report):
+        return report
+
+    return read(push()["report"])
+
+
 @pytest.mark.parametrize(
     ("build", "kwargs", "message"),
     [
@@ -1487,10 +1506,17 @@ def build_reader_of_two():
         ),
         pytest.param(
             build_reader_of_two,
-            {"upstream_xcoms": {("first", "note"): "x"}},
-            "Task 'combine' takes XComs of 'second' as arguments, and the test does not give them. "
-            'Pass upstream={"second": <value>}, also when a value is None.',
-            id="one-of-two",
+            {"upstream": {"second": 2}, "upstream_xcoms": {("first", "note"): "x"}},
+            "Task 'combine' takes XComs of 'first' as arguments, and the test does not give them. "
+            'Pass upstream={"first": <value>}, also when a value is None.',
+            id="other-key-of-the-task",
+        ),
+        pytest.param(
+            build_reader_of_another_key,
+            {"upstream": {"push": "done"}},
+            "Task 'read' takes XComs of 'report' of 'push' as arguments, and the test does not give them. "
+            'Pass upstream_xcoms={("push", "report"): <value>}, also when a value is None.',
+            id="key",
         ),
         pytest.param(
             build_reader_of_two,
@@ -1517,6 +1543,18 @@ def build_mapped_over_nothing():
     return double.expand(x=[])
 
 
+def build_mapped_over_mapped_upstream():
+    @task
+    def extract(x):
+        return x
+
+    @task
+    def double(x):
+        return x * 2
+
+    return double.expand(x=extract.expand(x=[10, None, 30]))
+
+
 @pytest.mark.parametrize(
     ("build", "kwargs", "message"),
     [
@@ -1531,6 +1569,12 @@ def build_mapped_over_nothing():
             {"upstream": {"extract": [10, 20, 30]}, "map_index": 99},
             "'double' expands to 3 task instances, so it has no map_index 99",
             id="upstream",
+        ),
+        pytest.param(
+            build_mapped_over_mapped_upstream,
+            {"upstream": {"extract": [10, None, 30]}, "map_index": 2},
+            "'double' expands to 2 task instances, so it has no map_index 2",
+            id="mapped-upstream-that-returned-none",
         ),
         pytest.param(
             build_mapped_over_nothing,
@@ -1571,18 +1615,6 @@ def build_ordering_only():
 
     extract() >> (op := read())
     return op
-
-
-def build_reader_of_another_key():
-    @task
-    def push():
-        return None
-
-    @task
-    def read(report):
-        return report
-
-    return read(push()["report"])
 
 
 def build_reader_of_none():
@@ -1686,7 +1718,7 @@ def build_api(**kwargs) -> InMemoryExecutionAPI:
         consumed_asset_events=[],
         partition_key=None,
     )
-    api = InMemoryExecutionAPI(dag_run, max_tries=0, should_retry=False, **{"mapped_tasks": {}, **kwargs})
+    api = InMemoryExecutionAPI(dag_run, max_tries=0, should_retry=False, **{"task_instances": {}, **kwargs})
     api.variables.update({"a": "1", "b": "2", "c": "3"})
     return api
 
@@ -1874,7 +1906,7 @@ OTHER_COUNT = {
     ],
 )
 def test_count_answers_only_the_own_mapped_task_in_this_run(query, status, body):
-    api = build_api(mapped_tasks={"g.t": True, "g.u": True}, task_coordinates=("g.t", 1), expanded_ti_count=3)
+    api = build_api(task_instances={"g.t": range(3), "g.u": range(3)}, task_coordinates=("g.t", 1))
 
     response = api(httpx2.Request("GET", f"http://in-memory.invalid./task-instances/count?{query}"))
 
@@ -1882,13 +1914,33 @@ def test_count_answers_only_the_own_mapped_task_in_this_run(query, status, body)
 
 
 def test_count_of_an_unmapped_task_is_refused():
-    api = build_api(mapped_tasks={"t": False}, task_coordinates=("t", -1))
+    api = build_api(task_instances={"t": [-1]}, task_coordinates=("t", -1))
 
     response = api(
         httpx2.Request("GET", "http://in-memory.invalid./task-instances/count?dag_id=d&task_ids=t&run_ids=r")
     )
 
     assert (response.status_code, response.json()) == (501, OTHER_COUNT)
+
+
+@pytest.mark.parametrize(
+    ("task_id", "map_index", "status"),
+    [
+        pytest.param("t", 1, 201, id="instance"),
+        pytest.param("t", 2, 404, id="past-the-instances"),
+        pytest.param("u", 5, 201, id="instances-run-task-cannot-work-out"),
+    ],
+)
+def test_xcom_is_written_only_to_a_task_instance_of_the_run(task_id, map_index, status):
+    api = build_api(task_instances={"t": range(2), "u": None}, task_coordinates=("t", 1))
+
+    response = api(
+        httpx2.Request(
+            "POST", f"http://in-memory.invalid./xcoms/d/r/{task_id}/k?map_index={map_index}", json=1
+        )
+    )
+
+    assert response.status_code == status
 
 
 def test_dates_in_another_zone_reach_the_task_in_utc():

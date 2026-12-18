@@ -246,8 +246,9 @@ def run_task(
         must be in a Dag.
     :param upstream: Return values of upstream tasks, by task id. For a mapped upstream task, or one in
         a mapped task group, give a list with one return value per map index. For a task with
-        ``multiple_outputs``, each key of its dict is stored too. Each task whose XCom the arguments of
-        the task take must be here or in ``upstream_xcoms``, also when its value is ``None``.
+        ``multiple_outputs``, each key of its dict is stored too. Each XCom the arguments of the task
+        take must be given, also when its value is ``None``: a return value here, another key here
+        through ``multiple_outputs`` or in ``upstream_xcoms``.
     :param upstream_xcoms: Other XComs of upstream tasks, as ``{(task_id, key): value}``. The task
         must not be mapped, and the key must not be ``return_value``: that is the value in
         ``upstream``.
@@ -291,7 +292,6 @@ def run_task(
     if dag is None:
         raise ValueError(f"Task {operator.task_id!r} is not in a Dag. Create it inside `with DAG(...)`.")
     connections = list(connections)
-    expanded_ti_count = _count_mapped_instances(operator, upstream or {})
     _validate_conf_against_dag_params(dag, conf or {})
     _check_arguments(
         operator,
@@ -304,8 +304,9 @@ def run_task(
         triggering_asset_events=triggering_asset_events or {},
         map_index=map_index,
         try_number=try_number,
-        expanded_ti_count=expanded_ti_count,
     )
+    state = _build_run_state(dag, upstream or {}, upstream_xcoms or {})
+    _check_task_instance(operator, state, map_index)
 
     now = timezone.utcnow()
     events = [
@@ -363,9 +364,8 @@ def run_task(
         dag_run,
         max_tries=max_tries,
         should_retry=try_number <= max_tries,
-        mapped_tasks={task_id: _is_mapped(t) for task_id, t in dag.task_dict.items()},
+        task_instances=state.task_instances,
         task_coordinates=(operator.task_id, map_index),
-        expanded_ti_count=expanded_ti_count,
     )
     api.variables.update(variables or {})
     api.previous_success = PrevSuccessfulDagRunResponse(
@@ -387,7 +387,11 @@ def run_task(
     own = (operator.dag_id, dag_run.run_id, operator.task_id)
     try:
         with _restore_secrets_masker(), _isolate_secrets() as removed_environment_variables:
-            _store_upstream_values(api, dag, dag_run.run_id, upstream or {}, upstream_xcoms or {})
+            for (task_id, index, key), value in state.xcoms.items():
+                coordinate = XComCoordinate(dag_id=dag.dag_id, run_id=dag_run.run_id, task_id=task_id)
+                api.xcoms[dag.dag_id, dag_run.run_id, task_id, key, index] = XCom._store(
+                    coordinate, index, key, value
+                )
             outcome = run_task_in_process(ti=ti, task=operator, client=api.build_client())
             try:
                 # The classes a downstream task of the Dag can load the results with.
@@ -494,41 +498,128 @@ def _is_mapped(task: Any) -> bool:
     return isinstance(task, MappedOperator) or task.get_closest_mapped_task_group() is not None
 
 
-def _count_mapped_instances(
-    operator: BaseOperator | MappedOperator, upstream: Mapping[str, Any]
-) -> int | None:
+@attrs.define(frozen=True)
+class _RunState:
     """
-    Return the number of instances of a mapped task, as the server gives it in ``expanded_ti_count``.
+    The Dag run the arguments of ``run_task`` describe, as it is when the task instance starts.
 
-    That is the product of the lengths of the expand input of the task, if it is mapped, and of each
-    mapped task group it is in. A length comes from a literal list or from an upstream value: the value
-    of an unmapped upstream task, or the list of return values of a mapped one. If a length is not
-    known, the count is None.
+    :param task_instances: The map indexes of the instances of each task of the Dag: ``[-1]`` for a task
+        that is not mapped, or None for a mapped task whose instances the arguments do not tell.
+    :param finished: The tasks whose return values the test gives.
+    :param xcoms: The value of each XCom stored before the task starts, by task id, map index and key.
+        An instance that returned None stored no return value.
     """
+
+    task_instances: dict[str, Sequence[int] | None]
+    finished: frozenset[str]
+    xcoms: dict[tuple[str, int, str], Any]
+
+
+def _build_run_state(
+    dag: DAG, upstream: Mapping[str, Any], upstream_xcoms: Mapping[tuple[str, str], Any]
+) -> _RunState:
+    """
+    Store the upstream values as the task runner does, and count the task instances as the server does.
+
+    The task runner stores nothing for a return value of None, else each key of a ``multiple_outputs``
+    dict, then the whole value. A mapped task has an instance for each combination of the lengths of
+    the expand input of the task and of each mapped task group it is in. The length of a literal list
+    is known. Over a mapped upstream task it is the number of its instances that stored a return value;
+    over an upstream task that is not mapped, the length of its return value. A mapped upstream task
+    whose length is not known has an instance for each of its values in ``upstream``.
+    """
+    xcoms: dict[tuple[str, int, str], Any] = {}
+    for task_id, value in upstream.items():
+        task = dag.task_dict[task_id]
+        for index, returned in enumerate(value) if _is_mapped(task) else [(-1, value)]:
+            if returned is None:
+                continue
+            if getattr(task, "multiple_outputs", False) and isinstance(returned, Mapping):
+                xcoms.update({(task_id, index, key): item for key, item in returned.items()})
+            xcoms[task_id, index, XCom.XCOM_RETURN_KEY] = returned
+    for (task_id, key), value in upstream_xcoms.items():
+        if (task_id, -1, key) in xcoms:
+            raise ValueError(f"upstream already gives key {key!r} of {task_id!r} through multiple_outputs")
+        xcoms[task_id, -1, key] = value
 
     def get_length(value: Any) -> int | None:
         if isinstance(value, PlainXComArg) and value.key == XCom.XCOM_RETURN_KEY:
-            given = upstream.get(value.operator.task_id)
-            return len(given) if isinstance(given, Sized) else None
+            producer = value.operator.task_id
+            if producer not in upstream:
+                return None
+            if _is_mapped(value.operator):
+                return sum(
+                    1
+                    for task_id, index, key in xcoms
+                    if (task_id, key) == (producer, XCom.XCOM_RETURN_KEY) and index >= 0
+                )
+            returned = xcoms.get((producer, -1, XCom.XCOM_RETURN_KEY))
+            return len(returned) if isinstance(returned, Sized) else None
         if isinstance(value, XComArg):
             return None
         return len(value) if isinstance(value, Sized) else None
 
-    expand_inputs = [group._expand_input for group in operator.iter_mapped_task_groups()]
-    if isinstance(operator, MappedOperator):
-        expand_inputs.append(operator._get_specified_expand_input())
-    if not expand_inputs:
-        return None
-    lengths = [
-        get_length(value)
-        for expand_input in expand_inputs
-        for value in (
-            expand_input.value.values()
-            if isinstance(expand_input, DictOfListsExpandInput)
-            else [expand_input.value]
+    def get_map_indexes(task: BaseOperator | MappedOperator) -> Sequence[int] | None:
+        if not _is_mapped(task):
+            return [-1]
+        expand_inputs = [group._expand_input for group in task.iter_mapped_task_groups()]
+        if isinstance(task, MappedOperator):
+            expand_inputs.append(task._get_specified_expand_input())
+        lengths = [
+            get_length(value)
+            for expand_input in expand_inputs
+            for value in (
+                expand_input.value.values()
+                if isinstance(expand_input, DictOfListsExpandInput)
+                else [expand_input.value]
+            )
+        ]
+        if None in lengths:
+            return range(len(upstream[task.task_id])) if task.task_id in upstream else None
+        count = math.prod(cast("list[int]", lengths))
+        if task.task_id in upstream and len(upstream[task.task_id]) != count:
+            raise ValueError(
+                f"{task.task_id!r} expands to {count} task instances, so upstream takes {count} return "
+                f"values for it, got {len(upstream[task.task_id])}"
+            )
+        return range(count)
+
+    return _RunState(
+        task_instances={task_id: get_map_indexes(task) for task_id, task in dag.task_dict.items()},
+        finished=frozenset(upstream),
+        xcoms=xcoms,
+    )
+
+
+def _check_task_instance(operator: BaseOperator | MappedOperator, state: _RunState, map_index: int) -> None:
+    """Reject a task instance the run does not have, or whose arguments take an XCom the test does not give."""
+    map_indexes = state.task_instances[operator.task_id]
+    if map_indexes is not None and map_index not in map_indexes:
+        raise ValueError(
+            f"{operator.task_id!r} expands to {len(map_indexes)} task instances, so it has no "
+            f"map_index {map_index}"
         )
+    given = {(task_id, XCom.XCOM_RETURN_KEY) for task_id in state.finished}
+    given.update((task_id, key) for task_id, _, key in state.xcoms)
+    if not (not_given := sorted(_get_referenced_xcoms(operator) - given)):
+        return
+    names = ", ".join(
+        repr(task_id) if key == XCom.XCOM_RETURN_KEY else f"{key!r} of {task_id!r}"
+        for task_id, key in not_given
+    )
+    return_values = [f'"{task_id}": <value>' for task_id, key in not_given if key == XCom.XCOM_RETURN_KEY]
+    other_keys = [
+        f'("{task_id}", "{key}"): <value>' for task_id, key in not_given if key != XCom.XCOM_RETURN_KEY
     ]
-    return None if None in lengths else math.prod(cast("list[int]", lengths))
+    arguments = " and ".join(
+        f"{name}={{{', '.join(entries)}}}"
+        for name, entries in (("upstream", return_values), ("upstream_xcoms", other_keys))
+        if entries
+    )
+    raise ValueError(
+        f"Task {operator.task_id!r} takes XComs of {names} as arguments, and the test does not give them. "
+        f"Pass {arguments}, also when a value is None."
+    )
 
 
 def _validate_conf_against_dag_params(dag: DAG, conf: Mapping[str, Any]) -> None:
@@ -551,7 +642,6 @@ def _check_arguments(
     triggering_asset_events: Mapping[Asset, Sequence[Mapping[str, Any]]],
     map_index: int,
     try_number: int,
-    expanded_ti_count: int | None,
 ) -> None:
     """Reject arguments that describe a run Airflow cannot make, which would give a wrong result."""
     if operator.is_stub:
@@ -578,11 +668,6 @@ def _check_arguments(
                 f"{task_id!r} is mapped, so upstream takes a list of its return values, one per map "
                 f"index, got {type(value).__name__}"
             )
-    if expanded_ti_count is not None and map_index >= expanded_ti_count:
-        raise ValueError(
-            f"{operator.task_id!r} expands to {expanded_ti_count} task instances, so it has no "
-            f"map_index {map_index}"
-        )
     for task_id, key in upstream_xcoms:
         if task_id == operator.task_id:
             raise ValueError(f"upstream_xcoms names {task_id!r}, the task that runs")
@@ -596,15 +681,6 @@ def _check_arguments(
             check_xcom_key_writable(key)
         except XComWriteRejected as e:
             raise ValueError(f"upstream_xcoms key {key!r} is reserved: {e.message}") from None
-        if key in _get_multiple_output_keys(dag.task_dict[task_id], upstream.get(task_id)):
-            raise ValueError(f"upstream already gives key {key!r} of {task_id!r} through multiple_outputs")
-    given = {*upstream, *(task_id for task_id, _ in upstream_xcoms)}
-    if not_given := sorted(_get_referenced_task_ids(operator) - given):
-        values = ", ".join(f'"{task_id}": <value>' for task_id in not_given)
-        raise ValueError(
-            f"Task {operator.task_id!r} takes XComs of {', '.join(map(repr, not_given))} as arguments, "
-            f"and the test does not give them. Pass upstream={{{values}}}, also when a value is None."
-        )
     if not_text := sorted(key for key, value in variables.items() if not isinstance(value, str)):
         raise TypeError(
             f"Variables hold text. Serialize the value of {not_text} first, as Variable.set does."
@@ -620,8 +696,8 @@ def _check_arguments(
         raise ValueError(f"triggering_asset_events has no event for {no_events}")
 
 
-def _get_referenced_task_ids(operator: BaseOperator | MappedOperator) -> set[str]:
-    """Return the tasks whose XComs the arguments of the task take, as the Dag sets them upstream of it."""
+def _get_referenced_xcoms(operator: BaseOperator | MappedOperator) -> set[tuple[str, str]]:
+    """Return the task id and key of each XCom the arguments of the task take."""
     if isinstance(operator, MappedOperator):
         arguments = [
             operator._get_specified_expand_input(),
@@ -629,14 +705,9 @@ def _get_referenced_task_ids(operator: BaseOperator | MappedOperator) -> set[str
         ]
     else:
         arguments = [getattr(operator, field, None) for field in operator.template_fields]
-    return {task.task_id for argument in arguments for task, _ in XComArg.iter_xcom_references(argument)}
-
-
-def _get_multiple_output_keys(task: Any, value: Any) -> set[str]:
-    """Return the keys the task runner stores from a ``multiple_outputs`` return value."""
-    if getattr(task, "multiple_outputs", False) and isinstance(value, Mapping):
-        return set(value)
-    return set()
+    return {
+        (task.task_id, key) for argument in arguments for task, key in XComArg.iter_xcom_references(argument)
+    }
 
 
 def _get_recorded_outlet_events(msg: SucceedTask, run_partition_key: str | None) -> list[AssetEventRecord]:
@@ -747,35 +818,3 @@ def _isolate_secrets() -> Iterator[Set[str]]:
             else:
                 os.environ[name] = value
         os.environ.update(removed)
-
-
-def _store_upstream_values(
-    api: InMemoryExecutionAPI,
-    dag: DAG,
-    run_id: str,
-    upstream: Mapping[str, Any],
-    upstream_xcoms: Mapping[tuple[str, str], Any],
-) -> None:
-    def store(task_id: str, map_index: int, key: str, value: Any) -> None:
-        coordinate = XComCoordinate(dag_id=dag.dag_id, run_id=run_id, task_id=task_id)
-        api.xcoms[dag.dag_id, run_id, task_id, key, map_index] = XCom._store(
-            coordinate, map_index, key, value
-        )
-
-    def store_return_value(task_id: str, map_index: int, value: Any) -> None:
-        # As the task runner does: nothing for None, else each key of a multiple_outputs dict first,
-        # then the whole value.
-        if value is None:
-            return
-        for key in _get_multiple_output_keys(dag.task_dict[task_id], value):
-            store(task_id, map_index, key, value[key])
-        store(task_id, map_index, XCom.XCOM_RETURN_KEY, value)
-
-    for task_id, value in upstream.items():
-        if _is_mapped(dag.task_dict[task_id]):
-            for index, item in enumerate(value):
-                store_return_value(task_id, index, item)
-        else:
-            store_return_value(task_id, -1, value)
-    for (task_id, key), value in upstream_xcoms.items():
-        store(task_id, -1, key, value)

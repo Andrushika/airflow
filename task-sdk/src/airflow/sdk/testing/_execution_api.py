@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Any
@@ -246,18 +247,17 @@ class InMemoryExecutionAPI:
         *,
         max_tries: int,
         should_retry: bool,
-        mapped_tasks: dict[str, bool],
+        task_instances: Mapping[str, Sequence[int] | None],
         task_coordinates: tuple[str, int] = ("", -1),
-        expanded_ti_count: int | None = None,
     ) -> None:
+        own = task_instances.get(task_coordinates[0])
         self.run_context = TIRunContext(
             dag_run=dag_run,
             max_tries=max_tries,
             should_retry=should_retry,
-            expanded_ti_count=expanded_ti_count,
+            expanded_ti_count=None if own is None or -1 in own else len(own),
         )
-        # Whether each task of the Dag is mapped, to find the task instances that exist in this run.
-        self.mapped_tasks = mapped_tasks
+        self.task_instances = task_instances
         # The task id and map index of the task instance this server runs.
         self.task_coordinates = task_coordinates
         self.xcoms: dict[_XComKey, Any] = {}
@@ -368,7 +368,8 @@ class InMemoryExecutionAPI:
         task_id, _ = self.task_coordinates
         dag_run = self.run_context.dag_run
         own = [("dag_id", dag_run.dag_id), ("run_ids", dag_run.run_id), ("task_ids", task_id)]
-        if sorted(request.url.params.multi_items()) != own or not self.mapped_tasks.get(task_id):
+        map_indexes = self.task_instances.get(task_id, [-1])
+        if sorted(request.url.params.multi_items()) != own or (map_indexes is not None and -1 in map_indexes):
             return self._refuse(request, _COUNTS_OTHER_TASK_INSTANCES)
         if self.run_context.expanded_ti_count is None:
             return self._refuse(request, _COUNTS_UNKNOWN_EXPANSION)
@@ -478,12 +479,17 @@ class InMemoryExecutionAPI:
         return httpx2.Response(200, json={"message": "ok"})
 
     def _has_task_instance(self, key: _XComKey) -> bool:
-        """Whether the XCom key names a task instance of this run: a mapped task has map indexes from 0."""
+        """
+        Whether the XCom key names a task instance of this run.
+
+        A mapped task whose instances ``run_task`` cannot work out takes any map index from 0.
+        """
         dag_id, run_id, task_id, _, map_index = key
         dag_run = self.run_context.dag_run
-        if (dag_id, run_id) != (dag_run.dag_id, dag_run.run_id) or task_id not in self.mapped_tasks:
+        if (dag_id, run_id) != (dag_run.dag_id, dag_run.run_id) or task_id not in self.task_instances:
             return False
-        return (map_index >= 0) == self.mapped_tasks[task_id]
+        map_indexes = self.task_instances[task_id]
+        return map_index >= 0 if map_indexes is None else map_index in map_indexes
 
     def _get_connection(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
         if conn := self.connections.get(match["connection_id"]):

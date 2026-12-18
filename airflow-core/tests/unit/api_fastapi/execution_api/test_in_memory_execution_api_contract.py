@@ -496,6 +496,37 @@ def read_upstream_expansion_count():
     return read.expand(x=extract()), {"upstream": {"extract": [10, 20, 30]}, "map_index": 1}
 
 
+def build_extract_with_none():
+    @task
+    def extract(x):
+        return x
+
+    return extract.expand(x=[10, None, 30])
+
+
+def expand_over_mapped_upstream_with_none():
+    @task
+    def read(x, ti):
+        return [x, ti.map_index, ti.expanded_ti_count]
+
+    return read.expand(x=build_extract_with_none()), {"upstream": {"extract": [10, None, 30]}, "map_index": 1}
+
+
+def read_mapped_upstream_with_none():
+    @task
+    def read(values, ti):
+        return [
+            list(values),
+            len(values),
+            values[1],
+            ti.xcom_pull(task_ids="extract", map_indexes=1, default="no xcom"),
+            ti.xcom_pull(task_ids="extract", map_indexes=2),
+            list(ti.xcom_pull(task_ids="extract")),
+        ]
+
+    return read(build_extract_with_none()), {"upstream": {"extract": [10, None, 30]}}
+
+
 def render_expand_kwargs_count():
     @task(map_index_template="{{ ti.map_index }}-of-{{ ti.expanded_ti_count }}")
     def read(x, prefix, ti):
@@ -1150,6 +1181,8 @@ SCENARIOS = [
     asset_schedule,
     read_literal_expansion_count,
     read_upstream_expansion_count,
+    expand_over_mapped_upstream_with_none,
+    read_mapped_upstream_with_none,
     render_expand_kwargs_count,
     seed_return_value_collision,
     push_reserved_loop_key,
@@ -1667,7 +1700,7 @@ def build_api() -> InMemoryExecutionAPI:
         consumed_asset_events=[],
         partition_key=None,
     )
-    return InMemoryExecutionAPI(dag_run, max_tries=0, should_retry=False, mapped_tasks={})
+    return InMemoryExecutionAPI(dag_run, max_tries=0, should_retry=False, task_instances={})
 
 
 def test_heartbeat_is_answered():
