@@ -1740,8 +1740,8 @@ def test_every_undeclared_route_is_refused():
 
     assert swallowed == {}, (
         "The in-memory Execution API of run_task answers each of these real routes as the declared route "
-        "it maps to. Declare each in ROUTES or REFUSED_ROUTES of airflow.sdk.testing._execution_api, ahead "
-        "of the route that swallows it."
+        "it maps to. Declare each in REFUSED_ROUTES of airflow.sdk.testing._execution_api, or in ROUTES "
+        "ahead of the route that swallows it."
     )
 
 

@@ -101,8 +101,10 @@ class RouteSpec:
 # route of either table, or a query parameter here, is not on the real server, when a body type here
 # differs from the real one, or when a real route that neither table names matches a route here, which
 # this server would answer. Any other real route or query parameter that neither table names passes it: a
-# task sends one only once the Task SDK client does, and this server refuses it. The first matching entry
-# of either table wins, so a literal path segment is listed before a parameter in its place.
+# task sends one only once the Task SDK client does, and this server refuses it. A request is matched to
+# the first entry of REFUSED_ROUTES that matches it, else to the first entry of ROUTES, so no answered
+# route takes the request of a refused one, and in each table a literal path segment is listed before a
+# parameter in its place.
 ROUTES: dict[str, RouteSpec] = {
     "PATCH /task-instances/{task_instance_id}/run": RouteSpec(
         "_start_task_instance",
@@ -289,7 +291,7 @@ class InMemoryExecutionAPI:
         self.unhandled: list[str] = []
         self.answered_routes: set[str] = set()
         self._routes = [
-            (route, _compile_path(route.split(" ", 1)[1])) for route in [*ROUTES, *REFUSED_ROUTES]
+            (route, _compile_path(route.split(" ", 1)[1])) for route in [*REFUSED_ROUTES, *ROUTES]
         ]
 
     def build_client(self) -> Client:

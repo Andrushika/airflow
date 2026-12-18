@@ -53,7 +53,7 @@ from airflow.sdk import (
     task_group,
 )
 from airflow.sdk._shared.secrets_masker import _secrets_masker, redact
-from airflow.sdk.api.client import VariableOperations
+from airflow.sdk.api.client import VariableOperations, XComOperations
 from airflow.sdk.api.datamodels._generated import DagRun, DagRunState, DagRunType
 from airflow.sdk.bases.xcom import BaseXCom
 from airflow.sdk.definitions.timetables.assets import AssetAndTimeSchedule, PartitionedAtRuntime
@@ -409,6 +409,48 @@ def test_refused_route_says_what_the_task_did(route):
     assert api.unhandled == [
         f"run_task does not support a task that {REFUSED_ROUTES[route]} (Execution API request: {route})"
     ]
+
+
+def test_each_declared_route_takes_its_own_requests():
+    api = build_api()
+    taken = {}
+    for route in [*ROUTES, *REFUSED_ROUTES]:
+        method, template = route.split(" ", 1)
+        request = httpx2.Request(method, f"http://in-memory.invalid.{re.sub(r'{[^}]+}', 'x', template)}")
+        if (matched := api._match_route(request)[0]) != route:
+            taken[route] = matched
+
+    assert taken == {}
+
+
+XCOM_HISTORY_ROUTE = "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}/history"
+
+
+@mock.patch.dict(REFUSED_ROUTES, {XCOM_HISTORY_ROUTE: "reads the history of an XCom"})
+@mock.patch.object(
+    XComOperations,
+    "get",
+    autospec=True,
+    side_effect=lambda operations, dag_id, run_id, task_id, key, *args, **kwargs: operations.client.get(
+        f"xcoms/{dag_id}/{run_id}/{task_id}/{key}/history"
+    ),
+)
+def test_refused_route_under_an_answered_route_is_refused(get):
+    with DAG("nested", schedule=None):
+
+        @task
+        def read(ti):
+            return BaseXCom.get_one(key="report", dag_id=ti.dag_id, run_id=ti.run_id, task_id=ti.task_id)
+
+        op = read()
+
+    with pytest.raises(NotImplementedError) as refused:
+        run_task(op)
+
+    assert str(refused.value) == (
+        "run_task does not support a task that reads the history of an XCom "
+        f"(Execution API request: {XCOM_HISTORY_ROUTE})"
+    )
 
 
 @mock.patch.object(
