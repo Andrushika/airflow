@@ -87,6 +87,7 @@ class RouteSpec:
     query: tuple[str, ...] = ()
     refused_query: dict[str, str] = field(default_factory=dict)
     body: Any = None
+    assumption: str | None = None
 
     @cached_property
     def body_adapter(self) -> TypeAdapter[Any]:
@@ -102,7 +103,9 @@ class RouteSpec:
 # parameter in its place.
 ROUTES: dict[str, RouteSpec] = {
     "PATCH /task-instances/{task_instance_id}/run": RouteSpec(
-        "_start_task_instance", body=TIEnterRunningPayload
+        "_start_task_instance",
+        body=TIEnterRunningPayload,
+        assumption="this try was not rescheduled before, and Airflow does not run in multi-team mode",
     ),
     "PATCH /task-instances/{task_instance_id}/state": RouteSpec("_accept", body=_TIStateUpdate),
     "PUT /task-instances/{task_instance_id}/heartbeat": RouteSpec("_accept_heartbeat", body=TIHeartbeatInfo),
@@ -115,7 +118,9 @@ ROUTES: dict[str, RouteSpec] = {
     "PATCH /task-instances/{task_instance_id}/skip-downstream": RouteSpec(
         "_skip_downstream", body=TISkippedDownstreamTasksStatePayload
     ),
-    "GET /task-instances/{task_instance_id}/validate-inlets-and-outlets": RouteSpec("_validate_assets"),
+    "GET /task-instances/{task_instance_id}/validate-inlets-and-outlets": RouteSpec(
+        "_validate_assets", assumption="every asset in the inlets and outlets of the task is active"
+    ),
     "GET /task-instances/{task_instance_id}/previous-successful-dagrun": RouteSpec("_get_previous_success"),
     "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}/slice": RouteSpec(
         "_get_xcom_slice",
@@ -152,11 +157,18 @@ ROUTES: dict[str, RouteSpec] = {
     "GET /variables/{variable_key:path}": RouteSpec("_get_variable"),
     "PUT /variables/{variable_key:path}": RouteSpec("_set_variable", body=VariablePostBody),
     "DELETE /variables/{variable_key:path}": RouteSpec("_delete_variable"),
-    "GET /store/ti/{task_instance_id}/{key:path}": RouteSpec("_get_task_state"),
+    "GET /store/ti/{task_instance_id}/{key:path}": RouteSpec(
+        "_get_task_state",
+        assumption="no earlier try or reschedule of the task instance stored a value under the key",
+    ),
     "PUT /store/ti/{task_instance_id}/{key:path}": RouteSpec("_set_task_state", body=TaskStateStorePutBody),
     "DELETE /store/ti/{task_instance_id}/{key:path}": RouteSpec("_delete_task_state"),
     "DELETE /store/ti/{task_instance_id}": RouteSpec("_clear_task_state"),
-    "POST /dag-runs/{dag_id}/{run_id}": RouteSpec("_trigger_dag_run", body=TriggerDAGRunPayload),
+    "POST /dag-runs/{dag_id}/{run_id}": RouteSpec(
+        "_trigger_dag_run",
+        body=TriggerDAGRunPayload,
+        assumption="the Dag to trigger exists, accepts the run and has no other run with the run id",
+    ),
     "GET /task-instances/count": RouteSpec(
         "_count_own_task_instances",
         query=("dag_id", "run_ids", "task_ids"),

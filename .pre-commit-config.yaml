@@ -2095,6 +2095,19 @@ repos:
         pass_filenames: false
         files: ^task-sdk/src/airflow/sdk/importers/yaml_importer/(models|parser|versions/.*)\.py$
         require_serial: true
+      - id: update-run-task-routes-doc
+        name: Update the Execution API requests run_task assumes or refuses in its docs
+        env:
+          PYTHONPYCACHEPREFIX: .build/pycache
+        entry: uv run --frozen --no-progress --project task-sdk -s scripts/ci/prek/update_run_task_routes_doc.py
+        language: python
+        pass_filenames: false
+        files: >
+          (?x)
+          ^task-sdk/src/airflow/sdk/testing/_execution_api\.py$|
+          ^task-sdk/docs/testing-tasks\.rst$|
+          ^scripts/ci/prek/update_run_task_routes_doc\.py$
+        require_serial: true
       - id: check-yaml-importer-schema-versions
         name: Check YAML DAG importer schema changes have corresponding version updates
         env:

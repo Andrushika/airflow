@@ -236,20 +236,79 @@ What a passing test does not prove
 * The secrets lookup: a real run reads a configured secrets backend and environment variables
   before it asks Airflow.
 
+``run_task`` answers some requests of the task on an assumption, and a test that passes says
+nothing about a case where the assumption is false. Each item names the request and what
+``run_task`` assumes:
+
+.. BEGIN AUTO-GENERATED RUN_TASK ASSUMPTIONS
+
+* ``PATCH /task-instances/{task_instance_id}/run``: this try was not rescheduled before, and Airflow does not run in multi-team mode.
+* ``GET /task-instances/{task_instance_id}/validate-inlets-and-outlets``: every asset in the inlets and outlets of the task is active.
+* ``GET /store/ti/{task_instance_id}/{key:path}``: no earlier try or reschedule of the task instance stored a value under the key.
+* ``POST /dag-runs/{dag_id}/{run_id}``: the Dag to trigger exists, accepts the run and has no other run with the run id.
+
+.. END AUTO-GENERATED RUN_TASK ASSUMPTIONS
+
 Requests that are not supported
 -------------------------------
 
 A task talks to Airflow through the Execution API, and ``run_task`` answers those requests from
-memory. A task never gets a made-up answer. For a request that ``run_task`` does not support,
-``run_task`` raises ``NotImplementedError``. The message first says what the task tried to do.
-Then the message names the request. For example, an ``ExternalTaskSensor`` that counts the runs of
-another Dag gives this message:
+memory. Each answer comes from the Dag and the values the test gives, or from an assumption.
+`What a passing test does not prove`_ lists the assumptions. For a request that ``run_task`` does
+not support, ``run_task`` raises ``NotImplementedError``. The message first says what the task
+tried to do. Then the message names the request. For example, an ``ExternalTaskSensor`` that counts
+the runs of another Dag gives this message:
 
 .. code-block:: text
 
     run_task does not support a task that counts runs of a Dag (Execution API request: GET /dag-runs/count)
 
-Other examples are a task that asks a human for input and a task that reads the state of a Dag run.
+``run_task`` raises ``NotImplementedError`` for each of these requests. Each item names the request
+and what a task that sends it does:
+
+.. BEGIN AUTO-GENERATED RUN_TASK REFUSALS
+
+* ``PATCH /task-instances/{task_instance_id}/dag-run-note``: sets the note of its Dag run.
+* ``GET /task-instances/breadcrumbs``: reads the finished task instances of a Dag run.
+* ``GET /task-instances/states``: reads the states of task instances of a Dag.
+* ``GET /task-instances/previous/{dag_id}/{task_id}``: reads an earlier task instance of a task.
+* ``GET /task-reschedules/{task_instance_id}/start_date``: reads the start date of its first reschedule.
+* ``GET /store/asset/by-name/value``: reads a value from the state store of an asset.
+* ``PUT /store/asset/by-name/value``: writes a value to the state store of an asset.
+* ``DELETE /store/asset/by-name/value``: deletes a value from the state store of an asset.
+* ``DELETE /store/asset/by-name/clear``: clears the state store of an asset.
+* ``GET /store/asset/by-uri/value``: reads a value from the state store of an asset.
+* ``PUT /store/asset/by-uri/value``: writes a value to the state store of an asset.
+* ``DELETE /store/asset/by-uri/value``: deletes a value from the state store of an asset.
+* ``DELETE /store/asset/by-uri/clear``: clears the state store of an asset.
+* ``GET /asset-events/by-asset``: reads the events of an asset.
+* ``GET /asset-events/by-asset-alias``: reads the events of an asset alias.
+* ``GET /assets/by-alias``: reads the assets of an asset alias.
+* ``GET /assets/by-name``: reads an asset by its name.
+* ``GET /assets/by-uri``: reads an asset by its URI.
+* ``GET /dag-runs/count``: counts runs of a Dag.
+* ``GET /dag-runs/previous``: reads an earlier run of a Dag.
+* ``GET /dag-runs/{dag_id}/previous``: reads an earlier run of a Dag.
+* ``GET /dag-runs/{dag_id}/{run_id}``: reads a Dag run.
+* ``GET /dag-runs/{dag_id}/{run_id}/state``: reads the state of a Dag run.
+* ``POST /dag-runs/{dag_id}/{run_id}/clear``: clears a Dag run.
+* ``GET /dags/{dag_id}``: reads the details of a Dag.
+* ``GET /hitlDetails/{task_instance_id}``: reads the response to a request for human input.
+* ``PATCH /hitlDetails/{task_instance_id}``: records the response to a request for human input.
+* ``POST /hitlDetails/{task_instance_id}``: asks a human for input.
+* ``GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}/slice`` with ``include_prior_dates``: reads an XCom of another Dag run.
+* ``GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}/slice`` with ``previous_iteration``: reads the result of the previous iteration of a task loop.
+* ``GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}/item/{offset}`` with ``previous_iteration``: reads the result of the previous iteration of a task loop.
+* ``GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}`` with ``offset``: reads a value of a mapped task by its position.
+* ``GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}`` with ``previous_iteration``: reads the result of the previous iteration of a task loop.
+* ``HEAD /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}`` with ``map_index``: counts the XComs of one map index.
+* ``HEAD /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}`` with ``previous_iteration``: reads the result of the previous iteration of a task loop.
+* ``GET /task-instances/count`` with ``map_index``: counts task instances other than those of its own mapped task in this Dag run.
+* ``GET /task-instances/count`` with ``task_group_id``: counts task instances other than those of its own mapped task in this Dag run.
+* ``GET /task-instances/count`` with ``logical_dates``: counts task instances other than those of its own mapped task in this Dag run.
+* ``GET /task-instances/count`` with ``states``: counts task instances other than those of its own mapped task in this Dag run.
+
+.. END AUTO-GENERATED RUN_TASK REFUSALS
 
 ``run_task`` also raises ``NotImplementedError`` for a task that reads an XCom of another Dag
 run. Examples are ``ti.xcom_pull(dag_id=...)`` and ``ti.xcom_pull(run_id=...)``. ``ti.xcom_pull`` with
