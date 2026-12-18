@@ -29,7 +29,7 @@ import json
 import math
 import os
 import threading
-from collections.abc import Iterable, Iterator, Mapping, Sequence, Set, Sized
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set, Sized
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -54,6 +54,9 @@ from airflow.sdk.api.datamodels._generated import (
     PrevSuccessfulDagRunResponse,
     TaskInstance,
     TaskInstanceState,
+    TIDeferredStatePayload,
+    TIRescheduleStatePayload,
+    TISuccessStatePayload,
 )
 from airflow.sdk.bases.operator import BaseOperator
 from airflow.sdk.bases.xcom import XComCoordinate
@@ -81,7 +84,7 @@ from airflow.sdk.definitions.timetables.trigger import (
 )
 from airflow.sdk.definitions.xcom_arg import PlainXComArg, XComArg
 from airflow.sdk.execution_time.cache import SecretCache
-from airflow.sdk.execution_time.comms import DeferTask, RescheduleTask, SucceedTask, XComResult
+from airflow.sdk.execution_time.comms import XComResult
 from airflow.sdk.execution_time.supervisor import allow_declared_deserialization_classes, run_task_in_process
 from airflow.sdk.execution_time.xcom import XCom
 from airflow.sdk.serde import deserialize
@@ -336,6 +339,49 @@ def run_task(
         mapped task group. When ``run_task`` knows the number of instances, it must be below that number.
     :param try_number: The attempt to run, which decides between ``up_for_retry`` and ``failed``.
     """
+    return _run_task(
+        task,
+        _run_in_this_process,
+        upstream=upstream,
+        upstream_xcoms=upstream_xcoms,
+        variables=variables,
+        connections=connections,
+        dag_run=dag_run,
+        previous_success=previous_success,
+        map_index=map_index,
+        try_number=try_number,
+    )
+
+
+def _run_in_this_process(
+    ti: TaskInstance, operator: BaseOperator | MappedOperator, api: InMemoryExecutionAPI
+) -> BaseException | None:
+    """Run the task instance in this process, and return the exception the task raised, if any."""
+    return run_task_in_process(ti=ti, task=operator, client=api.build_client()).error
+
+
+def _run_task(
+    task: BaseOperator | MappedOperator | XComArg,
+    launch: Callable[
+        [TaskInstance, BaseOperator | MappedOperator, InMemoryExecutionAPI], BaseException | None
+    ],
+    *,
+    upstream: Mapping[str, Any] | None = None,
+    upstream_xcoms: Mapping[tuple[str, str], Any] | None = None,
+    variables: Mapping[str, str] | None = None,
+    connections: Iterable[Connection] = (),
+    dag_run: DagRunInputs | None = None,
+    previous_success: Mapping[str, datetime] | None = None,
+    map_index: int = -1,
+    try_number: int = 1,
+) -> TaskTestResult:
+    """
+    Run the task instance as ``run_task`` does, started by ``launch``, and read the result from the API.
+
+    ``launch`` starts the task instance with a client of the in-memory API, waits for it to end, and
+    returns the exception the task raised. No request carries that exception, so a launcher that runs the
+    task in another process returns None.
+    """
     if threading.current_thread() is not threading.main_thread():
         raise RuntimeError("run_task must be called from the main thread")
     if isinstance(task, PlainXComArg):
@@ -448,7 +494,8 @@ def run_task(
                 api.xcoms[dag.dag_id, run.run_id, task_id, key, index] = XCom._store(
                     coordinate, index, key, value
                 )
-            outcome = run_task_in_process(ti=ti, task=operator, client=api.build_client())
+            exception = launch(ti, operator, api)
+            update = api.state_updates[-1]
             try:
                 # The classes a downstream task of the Dag can load the results with.
                 with allow_declared_deserialization_classes(dag):
@@ -459,7 +506,7 @@ def run_task(
                     }
             except ImportError as error:
                 raise ImportError(
-                    f"Task {operator.task_id!r} ended in state {TaskInstanceState(outcome.state).value!r}. "
+                    f"Task {operator.task_id!r} ended in state {TaskInstanceState(update.state).value!r}. "
                     "run_task cannot read an XCom the task stored, and a downstream task cannot either, "
                     f"unless [core] allowed_deserialization_classes names its class: {error}"
                 ) from error
@@ -469,15 +516,15 @@ def run_task(
         raise
     api.raise_if_unhandled()
 
-    _check_ignored_environment_variables(operator.task_id, api, removed_environment_variables, outcome.error)
+    _check_ignored_environment_variables(operator.task_id, api, removed_environment_variables, exception)
     result = TaskTestResult(
-        state=TaskInstanceState(outcome.state),
+        state=TaskInstanceState(update.state),
         task_id=operator.task_id,
         map_index=map_index,
         try_number=try_number,
         return_value=xcoms.get(XCom.XCOM_RETURN_KEY),
         xcoms=xcoms,
-        exception=outcome.error,
+        exception=exception,
         rendered_fields=api.rendered_fields or {},
         rendered_map_index=api.rendered_map_index,
         skipped_downstream=api.skipped_downstream,
@@ -495,21 +542,17 @@ def run_task(
             for dag_id, run_id, payload in api.triggered_dag_runs
         ],
     )
-    if isinstance(outcome.msg, SucceedTask):
-        return attrs.evolve(
-            result, outlet_events=_get_recorded_outlet_events(outcome.msg, dag_run.partition_key)
-        )
-    if isinstance(outcome.msg, RescheduleTask):
-        return attrs.evolve(result, reschedule_date=outcome.msg.reschedule_date)
-    if isinstance(outcome.msg, DeferTask):
+    if isinstance(update, TISuccessStatePayload):
+        return attrs.evolve(result, outlet_events=_get_recorded_outlet_events(update, dag_run.partition_key))
+    if isinstance(update, TIRescheduleStatePayload):
+        return attrs.evolve(result, reschedule_date=update.reschedule_date)
+    if isinstance(update, TIDeferredStatePayload):
         deferral = DeferralRecord(
-            classpath=outcome.msg.classpath,
-            trigger_kwargs=cast(
-                "dict[str, Any]", deserialize(cast("dict", outcome.msg.trigger_kwargs or {}))
-            ),
-            trigger_timeout=outcome.msg.trigger_timeout,
-            next_method=outcome.msg.next_method,
-            next_kwargs=cast("dict[str, Any]", deserialize(outcome.msg.next_kwargs or {})),
+            classpath=update.classpath,
+            trigger_kwargs=cast("dict[str, Any]", deserialize(cast("dict", update.trigger_kwargs or {}))),
+            trigger_timeout=update.trigger_timeout,
+            next_method=update.next_method,
+            next_kwargs=cast("dict[str, Any]", deserialize(update.next_kwargs or {})),
         )
         return attrs.evolve(result, deferral=deferral)
     return result
@@ -785,10 +828,12 @@ def _get_referenced_xcoms(operator: BaseOperator | MappedOperator) -> set[tuple[
     }
 
 
-def _get_recorded_outlet_events(msg: SucceedTask, run_partition_key: str | None) -> list[AssetEventRecord]:
+def _get_recorded_outlet_events(
+    update: TISuccessStatePayload, run_partition_key: str | None
+) -> list[AssetEventRecord]:
     """Return the asset events the server records for a task that succeeded, with the server's grouping."""
     plan = plan_outlet_events(
-        msg.task_outlets or [], msg.outlet_events or [], run_partition_key=run_partition_key
+        update.task_outlets or [], update.outlet_events or [], run_partition_key=run_partition_key
     )
     recorded: list[AssetEventRecord] = []
     for name, uri in plan.assets:

@@ -79,6 +79,7 @@ _TIStateUpdate = (
     | TIAwaitingInputStatePayload
     | TIRetryStatePayload
 )
+_STATE_UPDATE_ADAPTER: TypeAdapter[_TIStateUpdate] = TypeAdapter(_TIStateUpdate)
 
 
 @dataclass(frozen=True)
@@ -288,6 +289,8 @@ class InMemoryExecutionAPI:
         self.rendered_map_index: str | None = None
         # dag_id, run_id and request body of each Dag run the task triggered.
         self.triggered_dag_runs: list[tuple[str, str, TriggerDAGRunPayload]] = []
+        # The body of each state update the task instance sent, in order.
+        self.state_updates: list[_TIStateUpdate] = []
         self.unhandled: list[str] = []
         self.answered_routes: set[str] = set()
         self._routes = [
@@ -344,6 +347,7 @@ class InMemoryExecutionAPI:
         return httpx2.Response(200, content=self.run_context.model_dump_json())
 
     def _accept(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
+        self.state_updates.append(_STATE_UPDATE_ADAPTER.validate_json(request.content))
         payload = json.loads(request.content)
         # The server stores the label a terminal state carries, also when it is None after a retry.
         if "rendered_map_index" in payload:

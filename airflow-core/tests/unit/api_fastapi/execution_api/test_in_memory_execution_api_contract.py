@@ -20,6 +20,10 @@ Each scenario runs one task twice, on a worker and through ``run_task``, and com
 The worker is a supervisor in the test process with a forked task process that parses the scenario's
 Dag file, and the supervisor calls the real Execution API and database. The upstream tasks of the
 scenario run on the worker first, so the task reads the values they really stored.
+
+Each scenario also runs through ``run_task`` a second way: the task runs in such a forked task process
+instead of the test process, and the supervisor calls the in-memory Execution API of ``run_task``. That
+result must be the one ``run_task`` gives.
 """
 
 from __future__ import annotations
@@ -31,7 +35,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import UnionType
 from typing import Annotated, Any, Union, get_args, get_origin
-from unittest import mock
 
 import attrs
 import httpx2
@@ -42,7 +45,6 @@ from fastapi.openapi.utils import get_openapi
 from fastapi.routing import APIRoute, iter_route_contexts
 from pydantic import BaseModel
 from sqlalchemy import delete, select
-from uuid6 import uuid7
 
 from airflow.api_fastapi.core_api.datamodels.dag_run import TriggerDAGRunPostBody
 from airflow.api_fastapi.execution_api.routes import execution_api_router
@@ -94,7 +96,7 @@ from airflow.sdk.definitions.timetables.trigger import (
 from airflow.sdk.exceptions import AirflowSkipException, DownstreamTasksSkipped, ParamValidationError
 from airflow.sdk.execution_time.xcom import XCom
 from airflow.sdk.serde import deserialize
-from airflow.sdk.testing import DagRunInputs, run_task
+from airflow.sdk.testing import DagRunInputs, TaskTestResult, _run_in_this_process, _run_task, run_task
 from airflow.sdk.testing._execution_api import REFUSED_ROUTES, ROUTES, InMemoryExecutionAPI
 from airflow.utils.state import TaskInstanceState
 
@@ -1314,7 +1316,10 @@ def get_stable_exception(name: str, text: str, run_id: str) -> tuple[str, str]:
     return name, text.replace(repr(run_id), "'<run_id>'")
 
 
-def run_in_memory(build, run_values: dict[str, Any] | None = None) -> dict[str, Any]:
+def run_scenario(
+    build, run_values: dict[str, Any] | None, launch: Callable
+) -> tuple[TaskTestResult, InMemoryExecutionAPI]:
+    """Run the task of the scenario through ``run_task``, started by ``launch``, and return its API too."""
     with DAG("contract", params={"limit": 10}, **DAG_KWARGS.get(build, {"schedule": None})):
         op, kwargs = build()
     connections = [
@@ -1322,12 +1327,38 @@ def run_in_memory(build, run_values: dict[str, Any] | None = None) -> dict[str, 
         for conn_id, host in kwargs.pop("connections", {}).items()
     ]
     dag_run = attrs.evolve(kwargs.pop("dag_run", DEFAULT_DAG_RUN), **(run_values or {}))
-    with (
-        time_machine.travel(NOW, tick=False),
-        mock.patch("airflow.sdk.testing.InMemoryExecutionAPI", new=RecordedAPI),
-    ):
-        result = run_task(op, connections=connections, dag_run=dag_run, **kwargs)
-    run_id = RecordedAPI.created[-1].run_context.dag_run.run_id
+    apis: list[InMemoryExecutionAPI] = []
+
+    def launch_and_keep_api(ti, operator, api):
+        apis.append(api)
+        return launch(ti, operator, api)
+
+    with time_machine.travel(NOW, tick=False):
+        result = _run_task(op, launch_and_keep_api, connections=connections, dag_run=dag_run, **kwargs)
+    return result, apis[0]
+
+
+def run_in_child_process(
+    build, run_values: dict[str, Any] | None, dag_file: Path, run_in_task_process
+) -> tuple[TaskTestResult, tuple[str, str], InMemoryExecutionAPI]:
+    """
+    Run the task of the scenario through ``run_task``, in a task process under a supervisor.
+
+    Return the result, the exception the task log reports, and the API.
+    """
+    errors: list[tuple[str, str]] = []
+
+    def launch(ti, operator, api):
+        errors.append(run_in_task_process(ti, dag_file, api.build_client()))
+        return None
+
+    result, api = run_scenario(build, run_values, launch)
+    return result, errors[0], api
+
+
+def run_in_memory(build, run_values: dict[str, Any] | None = None) -> dict[str, Any]:
+    result, api = run_scenario(build, run_values, _run_in_this_process)
+    run_id = api.run_context.dag_run.run_id
     deferral = result.deferral
     return {
         "state": result.state.value,
@@ -1394,31 +1425,7 @@ def create_server_run(build, dag_maker, session, dag_file: Path, run_on_worker):
         )
         previous.start_date, previous.end_date = earlier["start_date"], earlier["end_date"]
         session.merge(previous)
-    inputs = kwargs.get("dag_run", DEFAULT_DAG_RUN)
-    logical_date = inputs.logical_date
-    run_kwargs: dict[str, Any] = {"partition_key": inputs.partition_key}
-    if run_type := inputs.run_type:
-        run_kwargs["run_type"] = run_type
-    if build in TRIGGERED:
-        body = TriggerDAGRunPostBody(logical_date=logical_date, run_after=NOW)
-        triggered = body.validate_context(dag_maker.serialized_dag)
-        run_kwargs.update(
-            run_id=triggered["run_id"],
-            data_interval=triggered["data_interval"],
-            run_after=triggered["run_after"],
-            run_type=DagRunType.MANUAL,
-        )
-    if run_type in ("scheduled", "backfill"):
-        # The run the timetable gives the scheduler for this logical date.
-        info = next(
-            info
-            for info in dag_maker.serialized_dag.iter_dagrun_infos_between(
-                logical_date - timedelta(days=1), logical_date + timedelta(days=1)
-            )
-            if info.logical_date == logical_date
-        )
-        run_kwargs.update(data_interval=info.data_interval, run_after=info.run_after)
-    dag_run = dag_maker.create_dagrun(logical_date=logical_date, conf=inputs.conf, **run_kwargs)
+    dag_run = create_dag_run(build, dag_maker, kwargs.get("dag_run", DEFAULT_DAG_RUN))
     tis = {(ti.task_id, ti.map_index): ti for ti in dag_run.get_task_instances(session=session)}
 
     def get_ti(task_id: str, map_index: int):
@@ -1450,6 +1457,34 @@ def create_server_run(build, dag_maker, session, dag_file: Path, run_on_worker):
     ti.try_number = kwargs.get("try_number", 1)
     session.commit()
     return operator, dag_run, ti
+
+
+def create_dag_run(build, dag_maker, inputs):
+    """Create the real run of the scenario's Dag, as the REST API trigger route or the scheduler makes it."""
+    logical_date = inputs.logical_date
+    run_kwargs: dict[str, Any] = {"partition_key": inputs.partition_key}
+    if run_type := inputs.run_type:
+        run_kwargs["run_type"] = run_type
+    if build in TRIGGERED:
+        body = TriggerDAGRunPostBody(logical_date=logical_date, run_after=NOW)
+        triggered = body.validate_context(dag_maker.serialized_dag)
+        run_kwargs.update(
+            run_id=triggered["run_id"],
+            data_interval=triggered["data_interval"],
+            run_after=triggered["run_after"],
+            run_type=DagRunType.MANUAL,
+        )
+    if run_type in ("scheduled", "backfill"):
+        # The run the timetable gives the scheduler for this logical date.
+        info = next(
+            info
+            for info in dag_maker.serialized_dag.iter_dagrun_infos_between(
+                logical_date - timedelta(days=1), logical_date + timedelta(days=1)
+            )
+            if info.logical_date == logical_date
+        )
+        run_kwargs.update(data_interval=info.data_interval, run_after=info.run_after)
+    return dag_maker.create_dagrun(logical_date=logical_date, conf=inputs.conf, **run_kwargs)
 
 
 def run_on_server(operator, dag_run, ti, session, dag_file: Path, run_on_worker) -> dict[str, Any]:
@@ -1559,6 +1594,24 @@ def test_in_memory_matches_server(build, dag_maker, session, tmp_path, run_on_wo
     assert in_memory == server
 
 
+@pytest.mark.parametrize("build", [pytest.param(build, id=build.__name__) for build in SCENARIOS])
+def test_child_process_matches_in_process(build, dag_maker, tmp_path, run_in_task_process):
+    dag_file = write_dag_file(tmp_path, build_dag, build)
+    with conf_vars(SCENARIO_CONF.get(build, {})):
+        with dag_maker(
+            "contract", params={"limit": 10}, serialized=True, **DAG_KWARGS.get(build, {"schedule": None})
+        ):
+            _, kwargs = build()
+        dag_run = create_dag_run(build, dag_maker, kwargs.get("dag_run", DEFAULT_DAG_RUN))
+        run_values = get_scenario_run_values(build, dag_run)
+        in_process, _ = run_scenario(build, run_values, _run_in_this_process)
+        in_child, child_error, _ = run_in_child_process(build, run_values, dag_file, run_in_task_process)
+
+    # No request carries the exception, so the task log of the child gives its class name and text.
+    assert child_error == (type(in_process.exception).__name__, str(in_process.exception))
+    assert attrs.evolve(in_child, exception=None) == attrs.evolve(in_process, exception=None)
+
+
 # When conf does not override params, the task runner does not validate conf, but airflow-core still
 # refuses to create the run.
 @pytest.mark.parametrize("conf_overrides_params", ["True", "False"])
@@ -1656,29 +1709,21 @@ def test_read_of_another_run_is_refused_in_memory(
     )
 
 
-class RecordedAPI(InMemoryExecutionAPI):
-    created: list[InMemoryExecutionAPI] = []
-
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        self.created.append(self)
-
-
-# Only a supervisor loop sends a heartbeat, and an in-process run has none.
-NOT_REACHED_IN_PROCESS = {"PUT /task-instances/{task_instance_id}/heartbeat"}
-
-
-@mock.patch("airflow.sdk.testing.InMemoryExecutionAPI", new=RecordedAPI)
-def test_every_answered_route_has_a_scenario():
-    RecordedAPI.created.clear()
+def test_every_answered_route_has_a_scenario(tmp_path, run_in_task_process):
+    answered: set[str] = set()
 
     # A scenario with a schedule needs the dates of a real run, and reaches no route the others miss.
     for build in SCENARIOS:
         if build not in DAG_KWARGS:
-            run_in_memory(build)
+            folder = tmp_path / build.__name__
+            folder.mkdir()
+            _, in_process = run_scenario(build, None, _run_in_this_process)
+            *_, in_child = run_in_child_process(
+                build, None, write_dag_file(folder, build_dag, build), run_in_task_process
+            )
+            answered |= in_process.answered_routes | in_child.answered_routes
 
-    answered = set().union(*(api.answered_routes for api in RecordedAPI.created))
-    assert answered == ROUTES.keys() - NOT_REACHED_IN_PROCESS
+    assert answered == ROUTES.keys()
 
 
 def get_body_shape(annotation: Any) -> Any:
@@ -1763,12 +1808,3 @@ def build_api() -> InMemoryExecutionAPI:
         partition_key=None,
     )
     return InMemoryExecutionAPI(dag_run, max_tries=0, should_retry=False, task_instances={})
-
-
-def test_heartbeat_is_answered():
-    api = build_api()
-
-    api.build_client().task_instances.heartbeat(uuid7(), pid=1)
-
-    assert api.answered_routes == NOT_REACHED_IN_PROCESS
-    assert api.unhandled == []

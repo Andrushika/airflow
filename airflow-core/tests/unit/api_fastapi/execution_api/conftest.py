@@ -139,16 +139,16 @@ def task_sdk_client(in_process_execution_api):
 
 
 @pytest.fixture
-def run_on_worker(task_sdk_client):
+def run_in_task_process():
     """
-    Run a task instance as a worker does, and return the exception its task log reports.
+    Run a task instance in a task process as a worker does, and return the exception its task log reports.
 
     The exception is its class name and its text, as ``type(e).__name__`` and ``str(e)`` give them:
     ``("NoneType", "None")`` when the task raised none.
 
     A supervisor in this process starts a task process that runs ``task_runner.main()``: it parses the
-    Dag file, runs the task and sends its requests to the supervisor, whose client calls this tree's
-    Execution API. The header names the task instance, as a worker's token does.
+    Dag file, runs the task and sends its requests to the supervisor, which answers them with the client
+    it is given.
 
     A worker on macOS starts a new interpreter; this task process is always forked, so it keeps the
     test's clock and configuration. It gets what a new process has where this test process differs:
@@ -157,14 +157,15 @@ def run_on_worker(task_sdk_client):
     after a fork.
     """
 
-    def run(ti: TaskInstance, dag_file: Path, *, random_seed: int | None = None) -> tuple[str, str]:
+    def run(
+        what: TIModel, dag_file: Path, client: Client, *, random_seed: int | None = None
+    ) -> tuple[str, str]:
         def target() -> None:
             SyncToAsync.single_thread_executor = ThreadPoolExecutor(max_workers=1)
             if random_seed is not None:
                 random.seed(random_seed)
             main()
 
-        task_sdk_client.headers["X-Airflow-In-Process-Attempt-Id"] = str(ti.id)
         bundle = {
             "name": "worker",
             "classpath": "airflow.dag_processing.bundles.local.LocalDagBundle",
@@ -173,10 +174,10 @@ def run_on_worker(task_sdk_client):
         task_log = CapturingLogger()
         with conf_vars({("dag_processor", "dag_bundle_config_list"): json.dumps([bundle])}):
             process = ActivitySubprocess.start(
-                what=TIModel.model_validate(ExecuteTask.make(ti).ti.model_dump()),
+                what=what,
                 dag_rel_path=dag_file.name,
                 bundle_info=BundleInfo(name="worker", version=None),
-                client=task_sdk_client,
+                client=client,
                 target=target,
                 logger=structlog.wrap_logger(task_log, processors=[]),
             )
@@ -193,5 +194,22 @@ def run_on_worker(task_sdk_client):
         if (error := next(errors, None)) is None:
             return type(None).__name__, str(None)
         return error["exc_type"], error["exc_value"]
+
+    return run
+
+
+@pytest.fixture
+def run_on_worker(task_sdk_client, run_in_task_process):
+    """
+    Run a task instance of the database as a worker does, with ``run_in_task_process``.
+
+    The supervisor's client calls this tree's Execution API, with a header that names the task
+    instance, as a worker's token does.
+    """
+
+    def run(ti: TaskInstance, dag_file: Path, *, random_seed: int | None = None) -> tuple[str, str]:
+        task_sdk_client.headers["X-Airflow-In-Process-Attempt-Id"] = str(ti.id)
+        what = TIModel.model_validate(ExecuteTask.make(ti).ti.model_dump())
+        return run_in_task_process(what, dag_file, task_sdk_client, random_seed=random_seed)
 
     return run
