@@ -56,7 +56,9 @@ with ``upstream``.
 What the test gives
 -------------------
 
-* ``upstream``: the return values of upstream tasks, by task id. For a mapped upstream task, or one
+* ``upstream``: the return value that the task receives from each upstream task, by task id.
+  ``run_task`` does not run an upstream task, and it does not check that the upstream task stores
+  this value. For a mapped upstream task, or one
   in a mapped task group, give a list with one return value per map index. If ``run_task`` can work out the number of
   instances of that task, the list must have that length. For an upstream task
   with ``multiple_outputs``, give its dict, and each key is stored too. A task can take the XCom of an upstream task in an
@@ -238,6 +240,9 @@ What a passing test does not prove
 * The scheduler and the executor: trigger rules, the order of the tasks, pools and priorities.
 * The secrets lookup: a real run reads a configured secrets backend and environment variables
   before it asks Airflow.
+* The upstream tasks: the task gets the values in ``upstream`` and ``upstream_xcoms``. ``run_task``
+  does not check that an upstream task returns or stores them. For example, an upstream task with
+  ``do_xcom_push=False`` stores no return value in a real run. Test the upstream task in its own test.
 
 ``run_task`` answers some requests of the task on an assumption, and a test that passes says
 nothing about a case where the assumption is false. Each item names the request and what

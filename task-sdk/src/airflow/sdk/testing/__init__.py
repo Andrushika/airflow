@@ -244,7 +244,8 @@ def run_task(
 
     :param task: The operator, mapped operator, or the result of calling a ``@task`` function. It
         must be in a Dag.
-    :param upstream: Return values of upstream tasks, by task id. For a mapped upstream task, or one in
+    :param upstream: The return value the task receives from each upstream task, by task id. The upstream
+        task does not run, and its settings are not checked. For a mapped upstream task, or one in
         a mapped task group, give a list with one return value per map index. For a task with
         ``multiple_outputs``, each key of its dict is stored too. Each XCom the arguments of the task
         take must be given, also when its value is ``None``: a return value here, another key here
