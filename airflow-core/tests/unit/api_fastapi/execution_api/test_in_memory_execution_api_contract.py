@@ -1052,6 +1052,18 @@ def trigger_events_restricted():
     return task(read_data_interval)(), {}
 
 
+def trigger_events_restricted_before_first_event():
+    return task(read_data_interval)(), {"dag_run": DagRunInputs(logical_date=EVENTS[0] - timedelta(days=1))}
+
+
+def trigger_events_restricted_at_an_event():
+    return task(read_data_interval)(), {"dag_run": DagRunInputs(logical_date=EVENTS[1])}
+
+
+def trigger_events_restricted_without_events():
+    return task(read_data_interval)(), {}
+
+
 def trigger_asset_or_time():
     return task(read_data_interval)(), {}
 
@@ -1093,6 +1105,9 @@ TRIGGERED = {
     trigger_asset_schedule,
     trigger_events,
     trigger_events_restricted,
+    trigger_events_restricted_before_first_event,
+    trigger_events_restricted_at_an_event,
+    trigger_events_restricted_without_events,
     trigger_asset_or_time,
     trigger_asset_and_time,
     trigger_multiple_crons,
@@ -1101,7 +1116,7 @@ TRIGGERED = {
     trigger_partitioned_asset,
 }
 
-# The logical date is between the two events, so a run restricted to events gets the first one.
+# The default logical date is between the two events, so a run restricted to events gets the first one.
 EVENTS = [pendulum.datetime(2026, 3, 1, tz="UTC"), pendulum.datetime(2026, 3, 10, tz="UTC")]
 CRON_WITH_INTERVAL = CronTriggerTimetable("0 0 * * *", timezone="UTC", interval=timedelta(hours=6))
 
@@ -1132,6 +1147,11 @@ DAG_KWARGS: dict[Callable, dict[str, Any]] = {
     trigger_asset_schedule: {"schedule": [Asset("s3://bucket/in")]},
     trigger_events: {"schedule": EventsTimetable(EVENTS)},
     trigger_events_restricted: {"schedule": EventsTimetable(EVENTS, restrict_to_events=True)},
+    trigger_events_restricted_before_first_event: {
+        "schedule": EventsTimetable(EVENTS, restrict_to_events=True)
+    },
+    trigger_events_restricted_at_an_event: {"schedule": EventsTimetable(EVENTS, restrict_to_events=True)},
+    trigger_events_restricted_without_events: {"schedule": EventsTimetable([], restrict_to_events=True)},
     trigger_asset_or_time: {
         "schedule": AssetOrTimeSchedule(timetable=CRON_WITH_INTERVAL, assets=[Asset("s3://bucket/in")])
     },
@@ -1250,6 +1270,9 @@ SCENARIOS = [
     trigger_asset_schedule,
     trigger_events,
     trigger_events_restricted,
+    trigger_events_restricted_before_first_event,
+    trigger_events_restricted_at_an_event,
+    trigger_events_restricted_without_events,
     trigger_asset_or_time,
     trigger_asset_and_time,
     trigger_multiple_crons,
