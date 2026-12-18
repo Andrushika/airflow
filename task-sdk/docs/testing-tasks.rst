@@ -57,10 +57,12 @@ What the test gives
 -------------------
 
 * ``upstream``: the return values of upstream tasks, by task id. For a mapped upstream task, or one
-  in a mapped task group, give a list with one return value per map index. For an upstream task
+  in a mapped task group, give a list with one return value per map index. If ``run_task`` can work out the number of
+  instances of that task, the list must have that length. For an upstream task
   with ``multiple_outputs``, give its dict, and each key is stored too. A task can take the XCom of an upstream task in an
-  argument, in a template field, or in ``expand`` or ``partial``. Give a value for each such upstream
-  task in ``upstream`` or ``upstream_xcoms``. If a value is missing, ``run_task`` raises
+  argument, in a template field, or in ``expand`` or ``partial``. Give each such XCom. A return value goes in
+  ``upstream``. Another key goes in ``upstream_xcoms``, or in a ``multiple_outputs`` dict in
+  ``upstream``. If a value is missing, ``run_task`` raises
   ``ValueError`` before the task runs. For an upstream task that returned ``None``, give ``None``.
   Then ``run_task`` stores no XCom for that task, as a Dag run does. ``run_task`` does not check
   the XComs that the task pulls with ``ti.xcom_pull``. A task can pull only the XComs of this Dag
@@ -221,7 +223,8 @@ around the task. For nested mapped task groups, the number is the product of the
 ``map_index`` outside that number makes ``run_task`` raise ``ValueError``. To read a task of its own
 group, the task asks Airflow for the number of its own instances. ``run_task`` answers with the
 number it worked out. It can work out a length only from a literal list or from the return value of
-an upstream task. For a group that expands over another value, such as the result of ``map``,
+an upstream task. For a mapped upstream task, the length is the number of its instances that
+returned a value other than ``None``, as in a Dag run. For a group that expands over another value, such as the result of ``map``,
 ``zip`` or ``concat``, ``run_task`` raises ``NotImplementedError`` for that request.
 
 What a passing test does not prove
