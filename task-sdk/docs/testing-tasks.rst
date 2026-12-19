@@ -118,16 +118,28 @@ What the test gives
 What the test can assert
 ------------------------
 
-The returned ``TaskTestResult`` holds the state of this try, the return value, every XCom the task
-pushed, the exception object the task raised, the rendered template fields, the downstream tasks
-the task asked to skip, the asset events the run records as ``AssetEventRecord`` objects, the
-Dag runs the task asked Airflow to create as ``TriggeredDagRunRecord`` objects, and the Variables
-after the run. Each ``AssetEventRecord`` holds the partition key of the event. That is
-the key the task gave the event, or else the partition key of the run. For a deferred task,
-``deferral`` holds a ``DeferralRecord`` with the trigger, the ``timeout`` the task gave the deferral
-and the method that resumes the task. For any other task, ``deferral`` is ``None``. ``run_task``
-stops when the task defers. It does not run the trigger, and it cannot continue the task with the
-resume method. For a sensor in reschedule mode the result holds the time of the next poke.
+The returned ``TaskTestResult`` has these fields:
+
+* ``state``: the state of this try.
+* ``task_id``, ``map_index`` and ``try_number``: the task instance and the try that ran.
+* ``return_value``: the return value the task stored.
+* ``xcoms``: every XCom the task pushed, by key.
+* ``exception``: the exception object the task raised.
+* ``rendered_fields``: the template fields after rendering.
+* ``rendered_map_index``: the rendered ``map_index_template``, if the task has one.
+* ``skipped_downstream``: the downstream tasks the task asked to skip.
+* ``outlet_events``: the asset events the run records, as ``AssetEventRecord`` objects. Each holds
+  the partition key of the event. That is the key the task gave the event, or else the partition
+  key of the run.
+* ``variables``: the Variables after the run.
+* ``triggered_dag_runs``: the Dag runs the task asked Airflow to create, as
+  ``TriggeredDagRunRecord`` objects.
+* ``deferral``: for a deferred task, a ``DeferralRecord`` with the trigger, the ``timeout`` the task
+  gave the deferral and the method that resumes the task. For any other task it is ``None``.
+* ``reschedule_date``: for a sensor in reschedule mode, the time of the next poke.
+
+``run_task`` stops when the task defers. It does not run the trigger, and it cannot continue the
+task with the resume method.
 
 When the task fails, ``run_task`` does not raise. It returns the result. The result keeps what the
 task did before it failed, such as the Variables it set and the Dag runs it asked Airflow to create.
