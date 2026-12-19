@@ -163,8 +163,10 @@ alarm goes off when the task ends.
 A test can run the same task object in many calls, for example a task of a Dag that the test
 imports from its file. Each call renders the templates from the Dag as written, also those of a
 notifier and of an object in an argument of the task. Each call also gives the task its own copy of
-each Param value. Other objects are not copied, so a mock or a fake that the test gives the task
-records what the task did with it.
+each Param value, or the value itself when it cannot be copied, such as an object that holds a lock.
+A change that the task makes to a value that cannot be copied stays for the next call.
+Other objects are not copied, so a mock or a fake that the test gives the task records what the task
+did with it.
 
 A task that triggers a Dag run
 ------------------------------

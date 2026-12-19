@@ -76,6 +76,7 @@ from airflow.providers.standard.operators.empty import EmptyOperator
 from airflow.providers.standard.operators.python import PythonOperator
 from airflow.sdk import (
     DAG,
+    BaseNotifier,
     BaseOperator,
     CronPartitionTimetable,
     PartitionedAtRuntime,
@@ -2281,6 +2282,92 @@ class TestDag:
         dag.test()
 
         assert seen_kwargs == ["vpc-abc123"]  # was [""] before the fix
+
+    def test_dag_test_renders_a_notifier_that_two_tasks_share_for_each_task(self, testing_dag_bundle):
+        class Announce(BaseNotifier):
+            template_fields = ("message",)
+
+            def __init__(self, message):
+                super().__init__()
+                self.message = message
+                self.sent = []
+
+            def notify(self, context):
+                self.sent.append(self.message)
+
+        announce = Announce(message="{{ ti.task_id }} done")
+        dag = DAG(
+            dag_id="test_dag_test_shared_notifier",
+            schedule=None,
+            start_date=DEFAULT_DATE,
+            default_args={"on_success_callback": announce},
+        )
+        with dag:
+
+            @task_decorator
+            def first():
+                return 1
+
+            @task_decorator
+            def second():
+                return 2
+
+            first() >> second()
+        sync_dag_to_db(dag)
+
+        dr = dag.test()
+
+        assert dr.state == DagRunState.SUCCESS
+        assert announce.sent == ["first done", "second done"]
+
+    def test_dag_test_renders_an_object_that_mapped_instances_share_for_each_instance(
+        self, testing_dag_bundle
+    ):
+        class Destination:
+            template_fields = ("path",)
+
+            def __init__(self, path):
+                self.path = path
+                self.written = []
+
+        destination = Destination("/tmp/{{ ti.map_index }}")
+        dag = DAG(dag_id="test_dag_test_mapped_partial", schedule=None, start_date=DEFAULT_DATE)
+        with dag:
+
+            @task_decorator
+            def write(destination, n):
+                destination.written.append(destination.path)
+
+            write.partial(destination=destination).expand(n=[0, 1])
+        sync_dag_to_db(dag)
+
+        dr = dag.test()
+
+        assert dr.state == DagRunState.SUCCESS
+        assert sorted(destination.written) == ["/tmp/0", "/tmp/1"]
+
+    def test_dag_test_gives_each_mapped_instance_its_own_param_value(self, testing_dag_bundle):
+        seen = []
+        dag = DAG(
+            dag_id="test_dag_test_mapped_param",
+            schedule=None,
+            start_date=DEFAULT_DATE,
+            params={"items": [0]},
+        )
+        with dag:
+
+            @task_decorator
+            def grow(n, params=None):
+                params["items"].append(n)
+                seen.append(list(params["items"]))
+
+            grow.expand(n=[1, 2])
+        sync_dag_to_db(dag)
+
+        dr = dag.test()
+
+        assert dr.state == DagRunState.SUCCESS
+        assert sorted(seen) == [[0, 1], [0, 2]]
 
     def test_dag_connection_file(self, tmp_path, testing_dag_bundle):
         test_connections_string = """

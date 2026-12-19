@@ -72,15 +72,25 @@ def undo_in_place_rendering() -> Iterator[None]:
     Rendering sets the template fields of a notifier, and of an object inside a template field such as an
     argument of a task, on the object that the Dag holds. A worker parses a fresh Dag for each task. A task
     run in process reuses these objects, so the next run would otherwise render the values of this one.
+    The task in the context is the run's own copy of the operator, so its fields keep the rendered values.
+
+    A field that cannot be put back does not stop the others. The first such error is raised once the
+    others are back, unless the block raised: then the error of the block is the one raised.
     """
     rendered: list[tuple[Any, str, Any]] = []
     token = _rendered_in_place.set(rendered)
+    errors: list[Exception] = []
     try:
         yield
     finally:
         _rendered_in_place.reset(token)
         for parent, attr_name, value in reversed(rendered):
-            setattr(parent, attr_name, value)
+            try:
+                setattr(parent, attr_name, value)
+            except Exception as error:
+                errors.append(error)
+    if errors:
+        raise errors[0]
 
 
 class Templater:
@@ -233,9 +243,9 @@ class Templater:
                     )
                 raise
             else:
-                if (rendered := _rendered_in_place.get()) is not None:
-                    rendered.append((parent, attr_name, value))
                 setattr(parent, attr_name, rendered_content)
+                if (rendered := _rendered_in_place.get()) is not None and parent is not context.get("task"):
+                    rendered.append((parent, attr_name, value))
 
     def _render(self, template, context, dag=None) -> Any:
         if self._should_render_native(dag):

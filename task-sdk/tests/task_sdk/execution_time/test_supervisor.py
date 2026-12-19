@@ -59,7 +59,7 @@ from task_sdk.execution_time import exec_probe_target
 from uuid6 import uuid7
 
 from airflow.executors.workloads import BundleInfo
-from airflow.sdk import DAG, BaseOperator, task_group, timezone
+from airflow.sdk import DAG, BaseOperator, Param, task_group, timezone
 from airflow.sdk._shared.secrets_masker import mask_secret
 from airflow.sdk.api import client as sdk_client
 from airflow.sdk.api.client import ServerResponseError
@@ -191,6 +191,7 @@ from airflow.sdk.execution_time.supervisor import (
     in_process_api_server,
     make_buffered_socket_reader,
     process_log_messages_from_subprocess,
+    run_task_in_process,
     set_supervisor_comms,
     supervise_task,
 )
@@ -5256,6 +5257,109 @@ class TestInProcessTestSupervisor:
 
         assert dag.params.dump() == {"from_dag": 1}
         assert task.params.dump() == {"from_dag": 1, "from_task": 2}
+
+    def test_start_leaves_a_param_with_no_value_unset_during_the_run(self, make_ti_context, mocker):
+        client = mocker.MagicMock(spec=sdk_client.Client)
+        client.task_instances = mocker.create_autospec(sdk_client.TaskInstanceOperations, instance=True)
+        client.task_instances.start.return_value = make_ti_context(conf={"limit": 3})
+        seen = []
+
+        class ReadDagParam(BaseOperator):
+            def execute(self, context):
+                param = context["dag"].params.get_param("limit")
+                seen.append((context["params"]["limit"], param.has_value, param.dump()["value"]))
+
+        with DAG(dag_id="test_dag", params={"limit": Param(type="integer")}):
+            task = ReadDagParam(task_id="read")
+        ti = TaskInstance(
+            id=uuid7(),
+            dag_version_id=uuid7(),
+            dag_id="test_dag",
+            task_id=task.task_id,
+            run_id="test_run",
+            try_number=1,
+            queue="default",
+        )
+
+        result = InProcessTestSupervisor.start(
+            what=ti, task=task, client=client, logger=mocker.MagicMock(spec=FilteringBoundLogger)
+        )
+
+        assert result.state == TaskInstanceState.SUCCESS
+        assert seen == [(3, False, None)]
+
+    def test_start_gives_the_task_a_param_value_that_cannot_be_copied(self, make_ti_context, mocker):
+        class Settings(dict):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.lock = threading.Lock()
+
+        client = mocker.MagicMock(spec=sdk_client.Client)
+        client.task_instances = mocker.create_autospec(sdk_client.TaskInstanceOperations, instance=True)
+        client.task_instances.start.return_value = make_ti_context()
+        settings = Settings(retries=3)
+        seen = []
+
+        class ReadParams(BaseOperator):
+            def execute(self, context):
+                seen.append(context["params"]["settings"])
+
+        with DAG(dag_id="test_dag"):
+            task = ReadParams(task_id="read", params={"settings": settings})
+        ti = TaskInstance(
+            id=uuid7(),
+            dag_version_id=uuid7(),
+            dag_id="test_dag",
+            task_id=task.task_id,
+            run_id="test_run",
+            try_number=1,
+            queue="default",
+        )
+
+        result = InProcessTestSupervisor.start(
+            what=ti, task=task, client=client, logger=mocker.MagicMock(spec=FilteringBoundLogger)
+        )
+
+        assert result.state == TaskInstanceState.SUCCESS
+        [given] = seen
+        assert given is settings
+
+    @pytest.mark.parametrize("mapped", [False, True], ids=["task", "mapped-task"])
+    def test_returned_task_keeps_its_rendered_template_fields(self, make_ti_context, mocker, mapped):
+        client = mocker.MagicMock(spec=sdk_client.Client)
+        client.task_instances = mocker.create_autospec(sdk_client.TaskInstanceOperations, instance=True)
+        client.task_instances.start.return_value = make_ti_context()
+
+        class Templated(BaseOperator):
+            template_fields = ("message",)
+
+            def __init__(self, *, message, **kwargs):
+                super().__init__(**kwargs)
+                self.message = message
+
+            def execute(self, context):
+                return None
+
+        with DAG(dag_id="test_dag"):
+            if mapped:
+                task = Templated.partial(task_id="templated").expand(message=["{{ run_id }}"])
+            else:
+                task = Templated(task_id="templated", message="{{ run_id }}")
+        ti = TaskInstance(
+            id=uuid7(),
+            dag_version_id=uuid7(),
+            dag_id="test_dag",
+            task_id=task.task_id,
+            run_id="test_run",
+            try_number=1,
+            map_index=0 if mapped else -1,
+            queue="default",
+        )
+
+        result = run_task_in_process(ti=ti, task=task, client=client)
+
+        assert result.state == TaskInstanceState.SUCCESS
+        assert result.ti.task.message == "test_run"
 
     def test_inprocess_supervisor_comms_roundtrip(self):
         """

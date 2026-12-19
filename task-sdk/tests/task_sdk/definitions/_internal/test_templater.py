@@ -24,7 +24,12 @@ import jinja2
 import pytest
 
 from airflow.sdk import DAG, ObjectStoragePath
-from airflow.sdk.definitions._internal.templater import LiteralValue, SandboxedEnvironment, Templater
+from airflow.sdk.definitions._internal.templater import (
+    LiteralValue,
+    SandboxedEnvironment,
+    Templater,
+    undo_in_place_rendering,
+)
 
 
 class TestTemplater:
@@ -298,6 +303,44 @@ class TestTemplater:
         templater._do_render_template_fields(parent, ["items"], context, jinja_env, set())
 
         assert parent.items == ["first", "second"]
+
+    @pytest.mark.parametrize("error_in_block", [None, RuntimeError])
+    def test_undo_in_place_rendering_puts_back_the_other_fields_when_one_cannot_be_put_back(
+        self, error_in_block
+    ):
+        class TakesOnlyRenderedValues:
+            template_fields = ("first", "second")
+
+            def __init__(self):
+                self.first = "{{ name }}"
+                self._second = "{{ name }}"
+
+            @property
+            def second(self):
+                return self._second
+
+            @second.setter
+            def second(self, value):
+                if "{{" in value:
+                    raise ValueError("second takes only a rendered value")
+                self._second = value
+
+        templater = Templater()
+        templater.template_ext = []
+        parent = TakesOnlyRenderedValues()
+
+        def render_in_the_block():
+            with undo_in_place_rendering():
+                templater._do_render_template_fields(
+                    parent, parent.template_fields, {"name": "world"}, templater.get_template_env(), set()
+                )
+                if error_in_block:
+                    raise error_in_block("the block failed")
+
+        with pytest.raises(error_in_block or ValueError):
+            render_in_the_block()
+
+        assert parent.first == "{{ name }}"
 
 
 @pytest.fixture

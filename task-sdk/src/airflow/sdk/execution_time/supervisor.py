@@ -78,6 +78,7 @@ from airflow.sdk.api.datamodels._generated import (
     TerminalStateNonSuccess,
 )
 from airflow.sdk.configuration import conf
+from airflow.sdk.definitions._internal.types import is_arg_set
 from airflow.sdk.exceptions import AirflowRuntimeError, ErrorType
 from airflow.sdk.execution_time import comms
 from airflow.sdk.execution_time.comms import (
@@ -2658,14 +2659,17 @@ def _restore_param_values(task) -> Generator[None, None, None]:
 
     A worker parses a fresh Dag for each task. A task run in process reuses the same objects, so neither a
     ``conf`` value nor a change the task makes to a value, such as an item added to a list, must reach
-    the next run.
+    the next run. A Param with no value keeps ``NOTSET``, which ``Param`` compares by identity, and a value
+    that cannot be copied is given to the run as it is, so a change the task makes to it reaches the next run.
     """
     dag_params = getattr(task.get_dag(), "params", None) or {}
     params = [*dag_params.values(), *(task.params or {}).values()]
     values = [param.value for param in params]
-    for param, value in zip(params, values):
-        param.value = copy.deepcopy(value)
     try:
+        for param, value in zip(params, values):
+            if is_arg_set(value):
+                with contextlib.suppress(Exception):
+                    param.value = copy.deepcopy(value)
         yield
     finally:
         for param, value in zip(params, values):

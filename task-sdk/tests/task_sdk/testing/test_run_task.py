@@ -2281,6 +2281,36 @@ def test_notifier_is_rendered_again_in_each_call():
     assert announce.sent == ["2026-03-05", "2026-03-06"]
 
 
+class Chart:
+    template_fields = ("path", "title")
+
+    def __init__(self, path):
+        self.path = path
+
+    @property
+    def title(self):
+        return "Chart of {{ ds }}"
+
+
+def test_object_with_a_template_field_that_cannot_be_set_is_put_back_and_the_task_fails():
+    chart = Chart("/tmp/{{ ds }}/chart.png")
+    with DAG("read_only_field", schedule=None):
+
+        @task
+        def draw(chart):
+            return chart.path
+
+        op = draw(chart)
+
+    first = run_task(op)
+    path_after_the_first_call = chart.path
+    second = run_task(op)
+
+    assert [first.state, second.state] == [TaskInstanceState.FAILED, TaskInstanceState.FAILED]
+    assert [type(first.exception), type(second.exception)] == [AttributeError, AttributeError]
+    assert path_after_the_first_call == "/tmp/{{ ds }}/chart.png"
+
+
 def test_task_instance_has_the_queue_of_the_task():
     with DAG("queue", schedule=None):
 
