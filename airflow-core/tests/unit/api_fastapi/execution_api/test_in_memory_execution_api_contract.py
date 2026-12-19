@@ -48,7 +48,10 @@ from sqlalchemy import delete, select
 
 from airflow.api_fastapi.core_api.datamodels.dag_run import TriggerDAGRunPostBody
 from airflow.api_fastapi.execution_api.routes import execution_api_router
+from airflow.assets.manager import AssetManager
 from airflow.configuration import conf as core_conf
+from airflow.jobs.job import Job
+from airflow.jobs.scheduler_job_runner import SchedulerJobRunner
 from airflow.models.asset import AssetEvent
 from airflow.models.connection import Connection
 from airflow.models.dagrun import DagRun as DagRunModel
@@ -102,6 +105,7 @@ from airflow.utils.state import TaskInstanceState
 
 from tests_common.test_utils.config import conf_vars
 from tests_common.test_utils.db import clear_db_connections, clear_db_variables
+from tests_common.test_utils.mock_executor import MockExecutor
 
 pytestmark = pytest.mark.db_test
 
@@ -958,20 +962,26 @@ def read_own_xcom_with_prior_dates():
     return op, {"upstream": {"push": "done"}}
 
 
-def read_scheduled_run():
-    @task
-    def read(dag_run):
-        return [
-            dag_run.run_type,
-            dag_run.run_id.split("__")[0],
-            dag_run.logical_date.isoformat(),
-            dag_run.run_after.isoformat(),
-            dag_run.data_interval_start.isoformat(),
-            dag_run.data_interval_end.isoformat(),
-        ]
+def read_run(dag_run):
+    return [
+        dag_run.run_type,
+        dag_run.run_id.split("__")[0],
+        dag_run.logical_date.isoformat(),
+        dag_run.run_after.isoformat(),
+        dag_run.data_interval_start.isoformat(),
+        dag_run.data_interval_end.isoformat(),
+    ]
 
-    return read(), {
+
+def read_scheduled_run():
+    return task(read_run)(), {
         "dag_run": DagRunInputs(run_type="scheduled", logical_date=LOGICAL_DATE - timedelta(hours=6))
+    }
+
+
+def read_backfill_run():
+    return task(read_run)(), {
+        "dag_run": DagRunInputs(run_type="backfill", logical_date=LOGICAL_DATE - timedelta(hours=6))
     }
 
 
@@ -979,6 +989,18 @@ def latest_only_in_scheduled_run():
     op = LatestOnlyOperator(task_id="latest_only")
     op >> EmptyOperator(task_id="after")
     return op, {"dag_run": DagRunInputs(run_type="scheduled", logical_date=LOGICAL_DATE)}
+
+
+def read_triggering_asset_events():
+    @task
+    def read(triggering_asset_events, dag_run):
+        return [
+            [event.extra for event in triggering_asset_events[Asset("s3://bucket/in")]],
+            dag_run.run_type,
+            dag_run.logical_date,
+        ]
+
+    return read(), {"dag_run": DagRunInputs(triggering_asset_events={Asset("s3://bucket/in"): [{"rows": 3}]})}
 
 
 def read_partition_key():
@@ -1129,7 +1151,11 @@ DAG_KWARGS: dict[Callable, dict[str, Any]] = {
     read_scheduled_run: {
         "schedule": CronTriggerTimetable("0 0 * * *", timezone="UTC", interval=timedelta(hours=6))
     },
+    read_backfill_run: {
+        "schedule": CronTriggerTimetable("0 0 * * *", timezone="UTC", interval=timedelta(hours=6))
+    },
     latest_only_in_scheduled_run: {"schedule": CronTriggerTimetable("0 * * * *", timezone="UTC")},
+    read_triggering_asset_events: {"schedule": [Asset("s3://bucket/in")]},
     read_partition_key: {"schedule": CronPartitionTimetable("0 0 * * *", timezone="UTC")},
     emit_partitioned_asset_events: {"schedule": CronPartitionTimetable("0 0 * * *", timezone="UTC")},
     cron_trigger_with_interval: {
@@ -1257,7 +1283,9 @@ SCENARIOS = [
     read_other_key_of_upstream,
     read_own_xcom_with_prior_dates,
     read_scheduled_run,
+    read_backfill_run,
     latest_only_in_scheduled_run,
+    read_triggering_asset_events,
     read_partition_key,
     emit_partitioned_asset_events,
     fail_after_last_retry,
@@ -1461,6 +1489,8 @@ def create_server_run(build, dag_maker, session, dag_file: Path, run_on_worker):
 
 def create_dag_run(build, dag_maker, inputs):
     """Create the real run of the scenario's Dag, as the REST API trigger route or the scheduler makes it."""
+    if inputs.triggering_asset_events:
+        return create_asset_triggered_run(dag_maker, inputs.triggering_asset_events)
     logical_date = inputs.logical_date
     run_kwargs: dict[str, Any] = {"partition_key": inputs.partition_key}
     if run_type := inputs.run_type:
@@ -1485,6 +1515,22 @@ def create_dag_run(build, dag_maker, inputs):
         )
         run_kwargs.update(data_interval=info.data_interval, run_after=info.run_after)
     return dag_maker.create_dagrun(logical_date=logical_date, conf=inputs.conf, **run_kwargs)
+
+
+def create_asset_triggered_run(dag_maker, triggering_asset_events):
+    """Record the asset events, and let the scheduler create and start the run of the Dag that consumes them."""
+    session = dag_maker.session
+    scheduler = SchedulerJobRunner(job=Job(), executors=[MockExecutor()])
+    # The scheduler starts a run only after its run_after, the time of the events, by the database clock,
+    # which time_machine does not move.
+    with time_machine.travel(NOW, tick=False):
+        for asset, extras in triggering_asset_events.items():
+            for extra in extras:
+                AssetManager.register_asset_change(asset=asset, extra=extra, session=session)
+        scheduler._create_dag_runs_asset_triggered(dag_models=[dag_maker.dag_model], session=session)
+        scheduler._start_queued_dagruns(session)
+    session.commit()
+    return session.scalars(select(DagRunModel).where(DagRunModel.dag_id == dag_maker.dag.dag_id)).one()
 
 
 def run_on_server(operator, dag_run, ti, session, dag_file: Path, run_on_worker) -> dict[str, Any]:
@@ -1548,6 +1594,7 @@ def _clean_db(session):
         clear_db_variables()
         clear_db_connections(add_default_connections_back=False)
         session.execute(delete(TaskStateStoreModel))
+        session.execute(delete(AssetEvent))
         session.commit()
 
     clean()
