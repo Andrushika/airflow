@@ -43,6 +43,7 @@ from airflow.sdk import (
     DAG,
     Asset,
     AssetAlias,
+    BaseNotifier,
     BaseOperator,
     Connection,
     Param,
@@ -2172,6 +2173,112 @@ def test_conf_of_one_call_does_not_reach_the_next():
 
     assert run_task(op, dag_run=DagRunInputs(conf={"n": 42})).return_value == 42
     assert run_task(op).return_value == 1
+
+
+def test_change_the_task_makes_to_a_param_value_does_not_reach_the_next_call():
+    with DAG("params", schedule=None, params={"items": [1]}):
+
+        @task
+        def grow(params=None):
+            params["items"].append(2)
+            return params["items"]
+
+        op = grow()
+
+    assert [run_task(op).return_value, run_task(op).return_value] == [[1, 2], [1, 2]]
+
+
+TWO_DAYS = [DagRunInputs(logical_date=LOGICAL_DATE + timedelta(days=days)) for days in (0, 1)]
+
+
+class Destination:
+    template_fields = ("path",)
+
+    def __init__(self, path):
+        self.path = path
+        self.written = []
+
+    def write(self):
+        self.written.append(self.path)
+        return self.path
+
+
+def test_object_in_an_argument_is_rendered_again_in_each_call():
+    destination = Destination("/tmp/{{ ds }}/report.csv")
+    with DAG("argument", schedule=None):
+
+        @task
+        def write(destination):
+            return destination.write()
+
+        op = write(destination)
+
+    paths = [run_task(op, dag_run=dag_run).return_value for dag_run in TWO_DAYS]
+
+    assert paths == ["/tmp/2026-03-05/report.csv", "/tmp/2026-03-06/report.csv"]
+    assert destination.written == paths
+
+
+class EnvVar:
+    def __init__(self, value):
+        self.value = value
+
+
+class EnvVarOperator(BaseOperator):
+    """Renders the ``value`` of an ``EnvVar`` by its own rule, as KubernetesPodOperator renders ``V1EnvVar``."""
+
+    template_fields = ("env_var",)
+
+    def __init__(self, *, env_var, **kwargs):
+        super().__init__(**kwargs)
+        self.env_var = env_var
+
+    def _render_nested_template_fields(self, content, context, jinja_env, seen_oids):
+        if isinstance(content, EnvVar):
+            self._do_render_template_fields(content, ("value",), context, jinja_env, seen_oids)
+        else:
+            super()._render_nested_template_fields(content, context, jinja_env, seen_oids)
+
+    def execute(self, context):
+        return self.env_var.value
+
+
+def test_object_an_operator_renders_by_its_own_rule_is_rendered_again_in_each_call():
+    with DAG("own_rule", schedule=None):
+        op = EnvVarOperator(task_id="env", env_var=EnvVar("{{ ds }}"))
+
+    assert [run_task(op, dag_run=dag_run).return_value for dag_run in TWO_DAYS] == [
+        "2026-03-05",
+        "2026-03-06",
+    ]
+
+
+class Announce(BaseNotifier):
+    template_fields = ("message",)
+
+    def __init__(self, message):
+        super().__init__()
+        self.message = message
+        self.sent = []
+
+    def notify(self, context):
+        self.sent.append(self.message)
+
+
+def test_notifier_is_rendered_again_in_each_call():
+    announce = Announce(message="{{ ds }}")
+    with DAG("notifier", schedule=None):
+
+        @task(on_success_callback=announce)
+        def noop():
+            return None
+
+        op = noop()
+
+    for dag_run in TWO_DAYS:
+        run_task(op, dag_run=dag_run)
+
+    assert announce.sent == ["2026-03-05", "2026-03-06"]
 
 
 def test_task_instance_has_the_queue_of_the_task():

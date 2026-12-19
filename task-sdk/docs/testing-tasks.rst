@@ -148,6 +148,12 @@ puts back the ``SIGALRM`` handler and the timer that the test had, such as those
 ``pytest-timeout``. The timer keeps its deadline. If the deadline passed during the task, the
 alarm goes off when the task ends.
 
+A test can run the same task object in many calls, for example a task of a Dag that the test
+imports from its file. Each call renders the templates from the Dag as written, also those of a
+notifier and of an object in an argument of the task. Each call also gives the task its own copy of
+each Param value. Other objects are not copied, so a mock or a fake that the test gives the task
+records what the task did with it.
+
 A task that triggers a Dag run
 ------------------------------
 
@@ -267,10 +273,6 @@ no error:
 * Listeners: a real task process calls the ``on_starting`` hook of each listener before the task
   runs. ``run_task`` does not, and neither does ``dag.test()``. A listener sees the task start
   running, end and stop, with no ``on_starting`` call first.
-* Notifiers: a ``BaseNotifier`` renders its template fields on itself. A real run parses the Dag
-  again, so each run renders its own values. When a test runs the same task object twice, the
-  notifier of the second run keeps the fields the first run rendered. For example, a message
-  ``"{{ ds }}"`` gives the date of the first run both times.
 * ``expand`` over ``.map()`` of an upstream value: ``ti.expanded_ti_count`` is ``None`` in
   ``run_task``. In a real run it is the number of instances, such as 3 for an upstream value of
   three items.

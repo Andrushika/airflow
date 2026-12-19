@@ -17,10 +17,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import logging
 import os
 from collections.abc import Collection, Iterable, Iterator, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -56,6 +58,29 @@ class LiteralValue(ResolveMixin):
 
 
 log = logging.getLogger(__name__)
+
+_rendered_in_place: ContextVar[list[tuple[Any, str, Any]] | None] = ContextVar(
+    "_rendered_in_place", default=None
+)
+
+
+@contextlib.contextmanager
+def undo_in_place_rendering() -> Iterator[None]:
+    """
+    Put back each template field that rendering sets in the block, to the value it had before the block.
+
+    Rendering sets the template fields of a notifier, and of an object inside a template field such as an
+    argument of a task, on the object that the Dag holds. A worker parses a fresh Dag for each task. A task
+    run in process reuses these objects, so the next run would otherwise render the values of this one.
+    """
+    rendered: list[tuple[Any, str, Any]] = []
+    token = _rendered_in_place.set(rendered)
+    try:
+        yield
+    finally:
+        _rendered_in_place.reset(token)
+        for parent, attr_name, value in reversed(rendered):
+            setattr(parent, attr_name, value)
 
 
 class Templater:
@@ -208,6 +233,8 @@ class Templater:
                     )
                 raise
             else:
+                if (rendered := _rendered_in_place.get()) is not None:
+                    rendered.append((parent, attr_name, value))
                 setattr(parent, attr_name, rendered_content)
 
     def _render(self, template, context, dag=None) -> Any:

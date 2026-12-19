@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import contextlib
+import copy
 import functools
 import importlib.util
 import io
@@ -2653,14 +2654,17 @@ def _restore_task_runner_process_state() -> Generator[None, None, None]:
 @contextlib.contextmanager
 def _restore_param_values(task) -> Generator[None, None, None]:
     """
-    Put back the values of the Dag's and task's Param objects, which the run's ``conf`` sets.
+    Give the run a copy of the value of each Param of the Dag and the task, and put back the values after.
 
-    A worker parses a fresh Dag for each task. A task run in process reuses the same objects, so a
-    ``conf`` value must not become the default of the next run.
+    A worker parses a fresh Dag for each task. A task run in process reuses the same objects, so neither a
+    ``conf`` value nor a change the task makes to a value, such as an item added to a list, must reach
+    the next run.
     """
     dag_params = getattr(task.get_dag(), "params", None) or {}
     params = [*dag_params.values(), *(task.params or {}).values()]
     values = [param.value for param in params]
+    for param, value in zip(params, values):
+        param.value = copy.deepcopy(value)
     try:
         yield
     finally:
@@ -2781,6 +2785,7 @@ class InProcessTestSupervisor(ActivitySubprocess):
             **kwargs,
         )
 
+        from airflow.sdk.definitions._internal.templater import undo_in_place_rendering
         from airflow.sdk.execution_time.task_runner import (
             RuntimeTaskInstance,
             check_xcom_backend_supports_loops,
@@ -2793,6 +2798,7 @@ class InProcessTestSupervisor(ActivitySubprocess):
         with (
             _restore_task_runner_process_state(),
             _restore_param_values(task),
+            undo_in_place_rendering(),
             allow_declared_deserialization_classes(task.dag),
             set_supervisor_comms(supervisor.comms),
         ):
