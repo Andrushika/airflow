@@ -164,5 +164,5 @@ def test_mapped_task_gets_one_element(map_index):
         build_size_dag().get_task("size"), upstream={"files": ["a.csv", "b.csv"]}, map_index=map_index
     )
 
-    assert result.state == TaskInstanceState.SUCCESS
+    assert result.state == TaskInstanceState.SUCCESS, result.exception
     assert result.return_value == 5

@@ -47,7 +47,7 @@ state are what a Dag run gives it. No metadata database, scheduler or API server
 
         result = run_task(report, upstream={"extract": [10, 20]}, variables={"region": "eu"})
 
-        assert result.state == "success"
+        assert result.state == "success", result.exception
         assert result.return_value == {"rows": 2, "region": "eu"}
 
 Only ``build_report`` runs. The ``extract`` task does not run: the test gives its return value
@@ -129,6 +129,18 @@ and the method that resumes the task. For any other task, ``deferral`` is ``None
 stops when the task defers. It does not run the trigger, and it cannot continue the task with the
 resume method. For a sensor in reschedule mode the result holds the time of the next poke.
 
+When the task fails, ``run_task`` does not raise. It returns the result. The result keeps what the
+task did before it failed, such as the Variables it set and the Dag runs it asked Airflow to create.
+So a test that checks only those values can pass while the task failed. Assert the state first,
+with the exception as the message:
+
+.. code-block:: python
+
+    assert result.state == "success", result.exception
+
+If the task failed, the pytest output then says why, for example
+``AssertionError: ValueError('bad row')``.
+
 ``skipped_downstream`` holds the task ids of the downstream tasks the task asked Airflow to skip,
 in the order the task sent them. For example, a ``@task.branch`` task that follows ``a`` and not
 ``b`` gives ``["b"]``. A mapped instance of a branch or short-circuit task sends no request, so the
@@ -183,6 +195,7 @@ end state of the task.
 
         result = run_task(trigger, dag_run=DagRunInputs(logical_date=datetime(2026, 3, 5, tzinfo=UTC)))
 
+        assert result.state == "success", result.exception
         [run] = result.triggered_dag_runs
         assert (run.dag_id, run.run_id, run.conf) == ("load", "load_2026-03-05", {"day": "2026-03-05"})
 
@@ -238,6 +251,7 @@ task outside the group reads the whole list.
             upstream={"per_file.download": ["/tmp/a.csv", "/tmp/b.csv", "/tmp/c.csv"]},
         )
 
+        assert result.state == "success", result.exception
         assert result.return_value == "loaded /tmp/b.csv"
 
 ``run_task`` works out the number of instances from the expand input of each mapped task group
