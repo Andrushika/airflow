@@ -129,12 +129,10 @@ and the method that resumes the task. For any other task, ``deferral`` is ``None
 stops when the task defers. It does not run the trigger, and it cannot continue the task with the
 resume method. For a sensor in reschedule mode the result holds the time of the next poke.
 
-``skipped_downstream`` keeps each task in the form the task sent it, because Airflow treats the
-two forms differently. For a task id, Airflow skips every task instance of that task. For a
-``(task_id, map_index)`` pair, it skips only the task instance at that map index.
-``@task.short_circuit`` sends task ids. Branch operators, such as ``@task.branch``, send pairs
-with map index ``-1``. For example, a ``@task.branch`` task that follows ``a`` and not ``b``
-gives ``[("b", -1)]``. A mapped instance of these tasks sends no request, so the list is empty.
+``skipped_downstream`` holds the task ids of the downstream tasks the task asked Airflow to skip,
+in the order the task sent them. For example, a ``@task.branch`` task that follows ``a`` and not
+``b`` gives ``["b"]``. A mapped instance of a branch or short-circuit task sends no request, so the
+list is empty.
 
 ``run_task`` loads the XComs of the task as a downstream task loads them. An operator of the Dag
 can declare the class of its output, for example with ``output_type``. That class loads. Another

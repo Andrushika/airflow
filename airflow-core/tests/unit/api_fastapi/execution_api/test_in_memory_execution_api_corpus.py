@@ -362,7 +362,7 @@ def project_in_memory(result) -> dict[str, Any]:
         "state": result.state.value,
         "xcoms": result.xcoms,
         "exception": type(result.exception).__name__,
-        "skipped": sorted(t if isinstance(t, str) else t[0] for t in result.skipped_downstream),
+        "skipped": sorted(result.skipped_downstream),
         "rendered_fields": result.rendered_fields,
         "rendered_map_index": result.rendered_map_index,
         "variables": result.variables,

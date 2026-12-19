@@ -196,11 +196,9 @@ class TaskTestResult:
     :param exception: The exception the task raised, if any.
     :param rendered_fields: The template fields of the task after rendering, by field name.
     :param rendered_map_index: The rendered ``map_index_template`` of the task instance, if it has one.
-    :param skipped_downstream: The downstream tasks the task asked to skip, each in the form the task
-        sent it. For a task id, Airflow skips every task instance of that task. For a
-        ``(task_id, map_index)`` pair, it skips only the task instance at that map index.
-        ``@task.short_circuit`` sends task ids. Branch operators, such as ``@task.branch``, send pairs
-        with map index ``-1``. A mapped instance of these tasks sends no request, so the list is empty.
+    :param skipped_downstream: The task ids of the downstream tasks the task asked Airflow to skip, in
+        the order the task sent them. A mapped instance of a branch or short-circuit task sends no
+        request, so the list is empty.
     :param outlet_events: The asset events the run records for the task: one for each asset in its
         ``outlets``, with the ``extra`` the task set, and those the task sent through an alias.
     :param variables: Every Variable after the run, by key.
@@ -222,7 +220,7 @@ class TaskTestResult:
     exception: BaseException | None = None
     rendered_fields: dict[str, Any] = attrs.field(factory=dict)
     rendered_map_index: str | None = None
-    skipped_downstream: list[str | tuple[str, int]] = attrs.field(factory=list)
+    skipped_downstream: list[str] = attrs.field(factory=list)
     outlet_events: list[AssetEventRecord] = attrs.field(factory=list)
     variables: dict[str, str] = attrs.field(factory=dict)
     triggered_dag_runs: list[TriggeredDagRunRecord] = attrs.field(factory=list)

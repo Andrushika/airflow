@@ -275,6 +275,50 @@ def test_outlet_events():
     ]
 
 
+def branch_to_report():
+    @task.branch
+    def choose():
+        return "report"
+
+    @task
+    def report():
+        pass
+
+    @task
+    def load():
+        pass
+
+    (op := choose()) >> [report(), load()]
+    return op
+
+
+def short_circuit_without_rows():
+    @task.short_circuit
+    def has_rows():
+        return False
+
+    @task
+    def load():
+        pass
+
+    (op := has_rows()) >> load()
+    return op
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(branch_to_report, id="branch"),
+        pytest.param(short_circuit_without_rows, id="short-circuit"),
+    ],
+)
+def test_skipped_downstream_holds_task_ids(build):
+    with DAG("skipped_downstream", schedule=None):
+        op = build()
+
+    assert run_task(op).skipped_downstream == ["load"]
+
+
 @pytest.mark.parametrize(
     ("kwargs", "state", "expected"),
     [

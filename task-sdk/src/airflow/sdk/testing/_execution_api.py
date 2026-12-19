@@ -284,7 +284,7 @@ class InMemoryExecutionAPI:
         self.not_found_connections: list[str] = []
         self.task_store: dict[str, Any] = {}
         self.previous_success = PrevSuccessfulDagRunResponse()
-        self.skipped_downstream: list[str | tuple[str, int]] = []
+        self.skipped_downstream: list[str] = []
         self.rendered_fields: dict[str, Any] | None = None
         self.rendered_map_index: str | None = None
         # dag_id, run_id and request body of each Dag run the task triggered.
@@ -380,9 +380,9 @@ class InMemoryExecutionAPI:
 
     def _skip_downstream(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
         for task in json.loads(request.content)["tasks"]:
-            target = task if isinstance(task, str) else (task[0], task[1])
-            if target not in self.skipped_downstream:
-                self.skipped_downstream.append(target)
+            task_id = task if isinstance(task, str) else task[0]
+            if task_id not in self.skipped_downstream:
+                self.skipped_downstream.append(task_id)
         return httpx2.Response(204)
 
     def _count_own_task_instances(self, match: re.Match[str], request: httpx2.Request) -> httpx2.Response:
