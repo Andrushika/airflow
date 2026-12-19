@@ -28,6 +28,7 @@ from datetime import UTC, datetime, timedelta, timezone
 from typing import ClassVar
 from unittest import mock
 
+import attrs
 import httpx2
 import pydantic
 import pytest
@@ -60,7 +61,6 @@ from airflow.sdk.definitions.timetables.assets import AssetAndTimeSchedule, Part
 from airflow.sdk.definitions.timetables.interval import CronDataIntervalTimetable
 from airflow.sdk.definitions.timetables.trigger import CronPartitionTimetable, CronTriggerTimetable
 from airflow.sdk.exceptions import (
-    AirflowNotFoundException,
     AirflowRuntimeError,
     ErrorType,
     ParamValidationError,
@@ -842,78 +842,62 @@ def read_warehouse():
     return read()
 
 
-def read_region_and_warehouse_or_defaults():
-    @task
-    def read():
-        try:
-            return Connection.get("warehouse").host
-        except AirflowNotFoundException:
-            return Variable.get("region", default="unset")
-
-    return read()
-
-
 @pytest.mark.parametrize(
-    ("build", "environment", "message"),
+    ("build", "environment"),
     [
+        pytest.param(read_region_or_default, {"AIRFLOW_VAR_REGION": "from-env"}, id="variable-with-default"),
+        pytest.param(read_region, {"AIRFLOW_VAR_REGION": "from-env"}, id="variable"),
         pytest.param(
-            read_region,
-            {"AIRFLOW_VAR_REGION": "from-env"},
-            "Task 'read' asked for a Variable or Connection that only the environment gives: "
-            'AIRFLOW_VAR_REGION. run_task ignores these environment variables. Pass variables={"region": <value>}.',
-            id="variable",
-        ),
-        pytest.param(
-            read_region_or_default,
-            {"AIRFLOW_VAR_REGION": "from-env"},
-            "Task 'read' asked for a Variable or Connection that only the environment gives: "
-            'AIRFLOW_VAR_REGION. run_task ignores these environment variables. Pass variables={"region": <value>}.',
-            id="variable-with-default",
-        ),
-        pytest.param(
-            read_warehouse,
-            {"AIRFLOW_CONN_WAREHOUSE": "postgres://env-host:5432/db"},
-            "Task 'read' asked for a Variable or Connection that only the environment gives: "
-            "AIRFLOW_CONN_WAREHOUSE. run_task ignores these environment variables. "
-            'Pass connections=[Connection(conn_id="warehouse", ...)].',
-            id="connection",
-        ),
-        pytest.param(
-            read_region_and_warehouse_or_defaults,
-            {"AIRFLOW_VAR_REGION": "from-env", "AIRFLOW_CONN_WAREHOUSE": "postgres://env-host:5432/db"},
-            "Task 'read' asked for a Variable or Connection that only the environment gives: "
-            "AIRFLOW_CONN_WAREHOUSE, AIRFLOW_VAR_REGION. run_task ignores these environment variables. "
-            'Pass variables={"region": <value>} and connections=[Connection(conn_id="warehouse", ...)].',
-            id="both-handled",
+            read_warehouse, {"AIRFLOW_CONN_WAREHOUSE": "postgres://env-host:5432/db"}, id="connection"
         ),
     ],
 )
-def test_secret_only_the_environment_gives_is_refused(build, environment, message):
+def test_environment_variable_does_not_change_the_result(build, environment):
     with DAG("ignored_environment_variable", schedule=None):
         op = build()
 
-    with mock.patch.dict(os.environ, environment), pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
-        run_task(op)
+    without = run_task(op)
+    with mock.patch.dict(os.environ, environment):
+        with_environment = run_task(op)
+
+    assert attrs.evolve(with_environment, exception=None) == attrs.evolve(without, exception=None)
+    assert repr(with_environment.exception) == repr(without.exception)
 
 
 @pytest.mark.parametrize(
-    ("build", "environment", "expected"),
+    ("build", "environment", "named"),
     [
-        pytest.param(read_region_or_default, {"AIRFLOW_VAR_OTHER": "from-env"}, "unset", id="other-variable"),
         pytest.param(
-            read_region_and_warehouse_or_defaults,
-            {"AIRFLOW_CONN_OTHER": "postgres://env-host:5432/db"},
-            "unset",
-            id="other-connection",
+            read_region_or_default,
+            {"AIRFLOW_VAR_REGION": "from-env", "AIRFLOW_VAR_OTHER": "from-env"},
+            ["AIRFLOW_VAR_REGION"],
+            id="variable",
+        ),
+        pytest.param(
+            read_warehouse,
+            {
+                "AIRFLOW_CONN_WAREHOUSE": "postgres://env-host:5432/db",
+                "AIRFLOW_CONN_OTHER": "postgres://env-host:5432/db",
+            },
+            ["AIRFLOW_CONN_WAREHOUSE"],
+            id="connection",
         ),
     ],
 )
-def test_environment_variable_of_another_secret_is_not_reported(build, environment, expected):
-    with DAG("other_environment_variable", schedule=None):
+def test_environment_variable_the_task_asked_for_is_named_in_a_warning(build, environment, named, caplog):
+    with DAG("ignored_environment_variable", schedule=None):
         op = build()
 
     with mock.patch.dict(os.environ, environment):
-        assert run_task(op).return_value == expected
+        run_task(op)
+
+    assert {
+        "event": "run_task ignores the AIRFLOW_VAR_* and AIRFLOW_CONN_* environment variables. "
+        "Pass the Variable or Connection the task asked for as variables= or connections=.",
+        "log_level": "warning",
+        "task_id": "read",
+        "environment_variables": named,
+    } in caplog
 
 
 class Report(pydantic.BaseModel):

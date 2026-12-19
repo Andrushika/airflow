@@ -78,10 +78,10 @@ What the test gives
   cache are not read, so the machine that runs the test cannot change its result. A subprocess
   the task starts follows the same rule when it inherits the environment, which is the default
   for the virtualenv operators. Variable values are text, as ``Variable.set`` stores them.
-  The task can ask for a Variable or Connection that the test does not give. If an
-  ``AIRFLOW_VAR_*`` or ``AIRFLOW_CONN_*`` environment variable holds that value, ``run_task``
-  raises ``ValueError`` after the run. It also raises when the task used a default instead.
-  The message names the environment variable. Give the value in ``variables`` or ``connections``.
+  A Variable or Connection that the test does not give is not found, also when an
+  ``AIRFLOW_VAR_*`` or ``AIRFLOW_CONN_*`` environment variable holds it. Then ``run_task`` logs a
+  warning that names the environment variable. The warning does not change the result. Give the
+  value in ``variables`` or ``connections``.
 * ``map_index`` and ``try_number``: the task instance. To test a retry, call ``run_task`` again
   with the next ``try_number``. Each call starts from nothing: the task state
   store and the XComs of an earlier try are not carried over. ``run_task`` can know the number of

@@ -34,6 +34,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import attrs
+import structlog
 from uuid6 import uuid7
 
 from airflow.sdk import timezone
@@ -101,6 +102,8 @@ __all__ = [
     "TriggeredDagRunRecord",
     "run_task",
 ]
+
+log = structlog.get_logger(logger_name=__name__)
 
 # The names airflow-core's EnvironmentVariablesBackend reads, followed by the upper-cased key.
 _VARIABLE_ENV_PREFIX = "AIRFLOW_VAR_"
@@ -310,7 +313,8 @@ def run_task(
     off, also for a process the task starts. A custom XCom backend that reads a Variable or Connection
     as ``run_task`` stores the upstream values or loads the results, outside the task, finds none. If
     the task asks for a Variable or Connection that only such an environment variable holds,
-    ``run_task`` raises ``ValueError`` after the run.
+    ``run_task`` logs a warning that names the environment variable. The result is the same as
+    without it.
 
     Call it from the main thread: the task runner installs a signal handler.
 
@@ -514,7 +518,7 @@ def _run_task(
         raise
     api.raise_if_unhandled()
 
-    _check_ignored_environment_variables(operator.task_id, api, removed_environment_variables, exception)
+    _warn_of_ignored_environment_variables(operator.task_id, api, removed_environment_variables)
     result = TaskTestResult(
         state=TaskInstanceState(update.state),
         task_id=operator.task_id,
@@ -853,42 +857,20 @@ def _get_recorded_outlet_events(
     return recorded
 
 
-def _check_ignored_environment_variables(
-    task_id: str, api: InMemoryExecutionAPI, removed: Set[str], error: BaseException | None
+def _warn_of_ignored_environment_variables(
+    task_id: str, api: InMemoryExecutionAPI, removed: Set[str]
 ) -> None:
-    """
-    Refuse a run in which the task asked for a Variable or Connection that only a removed variable gives.
-
-    The task can go on without the value, with a default, so the state of the run does not show the miss.
-    """
-    variables = sorted(
-        {key for key in api.not_found_variables if _VARIABLE_ENV_PREFIX + key.upper() in removed}
-    )
-    conn_ids = sorted(
-        {
-            conn_id
-            for conn_id in api.not_found_connections
-            if _CONNECTION_ENV_PREFIX + conn_id.upper() in removed
-        }
-    )
-    if not variables and not conn_ids:
-        return
-    names = sorted(
-        [_VARIABLE_ENV_PREFIX + key.upper() for key in variables]
-        + [_CONNECTION_ENV_PREFIX + conn_id.upper() for conn_id in conn_ids]
-    )
-    arguments: list[str] = []
-    if variables:
-        arguments.append("variables={" + ", ".join(f'"{key}": <value>' for key in variables) + "}")
-    if conn_ids:
-        arguments.append(
-            "connections=[" + ", ".join(f'Connection(conn_id="{conn_id}", ...)' for conn_id in conn_ids) + "]"
+    """Log one warning naming each removed environment variable that holds a value the task did not find."""
+    asked = {_VARIABLE_ENV_PREFIX + key.upper() for key in api.not_found_variables} | {
+        _CONNECTION_ENV_PREFIX + conn_id.upper() for conn_id in api.not_found_connections
+    }
+    if names := sorted(asked.intersection(removed)):
+        log.warning(
+            "run_task ignores the AIRFLOW_VAR_* and AIRFLOW_CONN_* environment variables. "
+            "Pass the Variable or Connection the task asked for as variables= or connections=.",
+            task_id=task_id,
+            environment_variables=names,
         )
-    raise ValueError(
-        f"Task {task_id!r} asked for a Variable or Connection that only the environment gives: "
-        f"{', '.join(names)}. run_task ignores these environment variables. "
-        f"Pass {' and '.join(arguments)}."
-    ) from error
 
 
 @contextlib.contextmanager
