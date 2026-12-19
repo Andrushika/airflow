@@ -39,11 +39,6 @@ from uuid6 import uuid7
 
 from airflow.sdk import timezone
 from airflow.sdk._shared.configuration.parser import CUSTOM_BACKEND_CONFIG_KEYS
-from airflow.sdk._shared.execution_api_rules import (
-    XComWriteRejected,
-    check_xcom_key_writable,
-    plan_outlet_events,
-)
 from airflow.sdk._shared.secrets_masker import SecretsMasker, _secrets_masker
 from airflow.sdk.api.datamodels._generated import (
     AssetEventDagRunReference,
@@ -89,7 +84,12 @@ from airflow.sdk.execution_time.comms import XComResult
 from airflow.sdk.execution_time.supervisor import allow_declared_deserialization_classes, run_task_in_process
 from airflow.sdk.execution_time.xcom import XCom
 from airflow.sdk.serde import deserialize
-from airflow.sdk.testing._execution_api import InMemoryExecutionAPI
+from airflow.sdk.testing._execution_api import (
+    InMemoryExecutionAPI,
+    XComWriteRejected,
+    check_xcom_key_writable,
+    plan_outlet_events,
+)
 
 if TYPE_CHECKING:
     from airflow.sdk import DAG, Asset, Connection

@@ -14,13 +14,19 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-"""An in-memory stand-in for the Execution API, serving one task instance from dictionaries."""
+"""
+An in-memory stand-in for the Execution API, serving one task instance from dictionaries.
+
+The rules for the XCom keys only Airflow writes, the mapped length of a return value and the asset events
+a task records repeat those of the airflow-core server. airflow-core's contract test compares what a task
+gets from them with the real server.
+"""
 
 from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Any
@@ -29,14 +35,9 @@ from urllib.parse import quote
 import httpx2
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
-from airflow.sdk._shared.execution_api_rules import (
-    EXTERNAL_CLEAR_TARGET_XCOM_KEY,
-    XComWriteRejected,
-    check_mapped_length,
-    check_xcom_key_writable,
-)
 from airflow.sdk.api.client import Client
 from airflow.sdk.api.datamodels._generated import (
+    AssetProfile,
     ConnectionResponse,
     DagRun,
     PrevSuccessfulDagRunResponse,
@@ -55,6 +56,7 @@ from airflow.sdk.api.datamodels._generated import (
     TriggerDAGRunPayload,
     VariablePostBody,
 )
+from airflow.sdk.bases.xcom import BaseXCom
 from airflow.sdk.configuration import conf
 
 # dag_id, run_id, task_id, key, map_index
@@ -242,6 +244,115 @@ def _includes_prior_dates(request: httpx2.Request) -> bool:
 def _get_int(request: httpx2.Request, name: str) -> int | None:
     value = request.url.params.get(name)
     return None if value is None else int(value)
+
+
+LOOP_XCOM_PREFIX = "_airflow_loop_"
+EXTERNAL_CLEAR_TARGET_XCOM_KEY = "_airflow_external_clear_target"
+
+
+class XComWriteRejected(ValueError):
+    """An XCom write the Execution API refuses with a 400, with the ``detail`` it answers with."""
+
+    def __init__(self, detail: str | dict[str, str]) -> None:
+        super().__init__(detail if isinstance(detail, str) else detail["message"])
+        self.detail = detail
+
+
+def check_xcom_key_writable(key: str) -> None:
+    """Refuse a key that only Airflow writes."""
+    if key.startswith(LOOP_XCOM_PREFIX):
+        raise XComWriteRejected("Reserved loop XCom key")
+    if key == EXTERNAL_CLEAR_TARGET_XCOM_KEY:
+        raise XComWriteRejected("Reserved XCom key")
+
+
+def check_mapped_length(key: str, mapped_length: int | None, *, max_map_length: int) -> None:
+    """Refuse a mapped length on a key the scheduler does not read, or one longer than the limit."""
+    if mapped_length is None:
+        return
+    if key != BaseXCom.XCOM_RETURN_KEY:
+        raise XComWriteRejected(
+            {
+                "reason": "invalid_mapped_length_key",
+                "message": f"mapped_length is only valid for the {BaseXCom.XCOM_RETURN_KEY!r} key.",
+            }
+        )
+    if mapped_length > max_map_length:
+        raise XComWriteRejected(
+            {
+                "reason": "unmappable_return_value_length",
+                "message": "pushed value is too large to map as a downstream's dependency",
+            }
+        )
+
+
+# An asset by name and URI.
+AssetKey = tuple[str, str]
+
+
+@dataclass
+class OutletEventPlan:
+    """
+    The asset events to record for a task that succeeded.
+
+    Every event is recorded with the partition key of the run, unless the task gave the event its own.
+
+    :param assets: The declared assets, without duplicates, in the order the task declares them.
+    :param payloads: For each asset, the events the task wrote to it directly, as extra and the partition
+        key to record. An asset with no payload gets one event with no extra.
+    :param from_aliases: For each distinct asset, asset extra and event extra sent through a declared alias,
+        the names of the aliases that sent it. The extras are JSON with sorted keys.
+    """
+
+    assets: list[AssetKey] = field(default_factory=list)
+    payloads: dict[AssetKey, list[tuple[dict[str, Any], str | None]]] = field(default_factory=dict)
+    from_aliases: dict[tuple[AssetKey, str, str], set[str]] = field(default_factory=dict)
+
+
+def plan_outlet_events(
+    task_outlets: Iterable[AssetProfile],
+    outlet_events: Iterable[Mapping[str, Any]],
+    *,
+    run_partition_key: str | None,
+) -> OutletEventPlan:
+    """
+    Group the outlet events a task sent into the asset events to record.
+
+    An event sent through an alias is recorded only for a declared alias. Events through several aliases
+    with the same asset and extras become one event.
+    """
+    outlets = list(task_outlets)
+    events = list(outlet_events)
+    plan = OutletEventPlan()
+    for outlet in outlets:
+        if (
+            outlet.type == "Asset"
+            and outlet.name
+            and outlet.uri
+            and (outlet.name, outlet.uri) not in plan.assets
+        ):
+            plan.assets.append((outlet.name, outlet.uri))
+    for event in events:
+        if "source_alias_name" in event:
+            continue
+        key = (event["dest_asset_key"]["name"], event["dest_asset_key"]["uri"])
+        partition_key = event.get("partition_key")
+        plan.payloads.setdefault(key, []).append(
+            (event["extra"], run_partition_key if partition_key is None else partition_key)
+        )
+    aliases = {outlet.name for outlet in outlets if outlet.type == "AssetAlias" and outlet.name}
+    for event in events:
+        alias = event.get("source_alias_name")
+        if alias is None or alias not in aliases:
+            continue
+        key = (event["dest_asset_key"]["name"], event["dest_asset_key"]["uri"])
+        group = (
+            key,
+            json.dumps(event.get("dest_asset_extra", {}), sort_keys=True),
+            json.dumps(event["extra"], sort_keys=True),
+        )
+        plan.from_aliases.setdefault(group, set()).add(alias)
+    return plan
 
 
 class _NoRetryClient(Client):

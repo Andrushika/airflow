@@ -74,7 +74,6 @@ POSSIBLE_TEST_FOLDERS = [
     "sensors",
     "serialization",
     "state",
-    "execution_api_rules",
     "task",
     "template",
     "test_utils",

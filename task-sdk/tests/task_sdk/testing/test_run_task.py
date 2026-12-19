@@ -1884,6 +1884,37 @@ def test_in_memory_answer(path, status, body):
     assert (response.status_code, response.json()) == (status, body)
 
 
+@pytest.mark.parametrize(
+    ("path", "status", "body"),
+    [
+        pytest.param(
+            "/xcoms/d/r/t/rows?mapped_length=2",
+            400,
+            {
+                "detail": {
+                    "reason": "invalid_mapped_length_key",
+                    "message": "mapped_length is only valid for the 'return_value' key.",
+                }
+            },
+            id="mapped-length-of-another-key",
+        ),
+        pytest.param(
+            "/xcoms/d/r/t/return_value?mapped_length=3",
+            201,
+            {"message": "ok"},
+            id="mapped-length-at-the-limit",
+        ),
+    ],
+)
+@conf_vars({("core", "max_map_length"): "3"})
+def test_in_memory_answer_to_xcom_write(path, status, body):
+    api = build_api(task_instances={"t": [-1]})
+
+    response = api(httpx2.Request("POST", f"http://in-memory.invalid.{path}", json=[1, 2, 3]))
+
+    assert (response.status_code, response.json()) == (status, body)
+
+
 def test_task_outside_a_dag_is_rejected():
     op = BashOperator(task_id="alone", bash_command="echo hi")
 
