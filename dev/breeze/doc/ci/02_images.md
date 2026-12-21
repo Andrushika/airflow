@@ -72,15 +72,11 @@ documentation](https://airflow.apache.org/docs/docker-stack/index.html)
 
 ## CI image
 
-The CI image is used by [Breeze](../README.rst) as the shell
-image but it is also used during CI tests. The image is single segment
-image that contains Airflow installation with "all" dependencies
-installed. It is optimised for rebuild speed. It installs PIP
-dependencies from the current branch first -so that any changes in
-`pyproject.toml` do not trigger reinstalling of all dependencies. There
-is a second step of installation that re-installs the dependencies from
-the latest sources so that we are sure that latest dependencies are
-installed.
+Breeze uses the CI image for local development and CI tests. It preinstalls locked
+third-party dependencies before copying the full checkout and installing the workspace.
+By default, changing a `pyproject.toml` file or the root `uv.lock` invalidates that layer.
+See [Using docker cache during builds](#using-docker-cache-during-builds) for sharing
+the layer across local builds with different manifests.
 
 # Building docker images from current sources
 
@@ -232,6 +228,36 @@ rebuild of CI images, it takes usually less than a minute when cache is
 used. For CI images this is usually the best strategy - to use default
 "pull" cache. This is default strategy when [Breeze](../README.rst)
 builds are performed.
+
+When rebuilding CI images in several local worktrees, you can pick a trusted commit as a
+common dependency base. For example, in a shell where you switch between worktrees based
+on `main`, run the export once and build in each worktree as needed. The example assumes
+that `upstream` points to the Apache Airflow repository.
+
+```bash
+export BREEZE_CI_DEPENDENCY_BASE="$(git rev-parse upstream/main)"
+breeze ci-image build --python 3.11
+```
+
+Use the same full commit SHA across shells. Breeze reads that commit's root `uv.lock` and
+every `pyproject.toml` from local Git objects. BuildKit mounts them only to preinstall
+third-party packages, leaving pip and uv in place. The final sync uses the checkout's
+own manifests and workspace sources. If the base requires a newer version of `uv` than
+the image provides, the dry run fails and the build skips the preinstall.
+Builds can reuse the preinstall layer while the base manifests, build settings and preceding
+layers match. The regular CI registry cache uses the checkout's manifests, so expect to
+install third-party packages locally the first time you use a shared base. Later builds
+can reuse that local layer, including when `breeze shell` needs to build an image.
+Changing the variable alone does not trigger a build.
+
+Refresh the SHA after dependency upgrades or security fixes. Removed packages can still take
+space in the lower layer. Unset `BREEZE_CI_DEPENDENCY_BASE` to use the checkout throughout.
+An unavailable commit fails before the build. If the build with a dependency base fails,
+including when a removed package takes a file another package needs, Breeze tries the
+checkout's manifests once before any automatic dependency upgrade. CI, pushes, registry
+cache preparation, dependency upgrades and builds with caching disabled use the checkout.
+Setting `DOCKER_CACHE=disabled` always disables the shared base, including for implicit
+builds such as `breeze shell` and when overriding the cache mode on the command line.
 
 For Production Image - which is far smaller and faster to build, it's
 better to use local build cache (the standard mechanism that docker

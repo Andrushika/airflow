@@ -181,6 +181,33 @@ def test_locked_third_party_install_skips_when_providers_are_excluded(
         assert "uv sync --all-packages --frozen --group ci-image --no-install-workspace" in result.stdout
 
 
+def test_dependency_base_preserves_the_tools_that_sync_the_checkout(image_scripts: Path, tmp_path: Path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _write_logging_stubs(bin_dir, EXIT_NO_EXCLUDED_MEMBERS)
+    log = tmp_path / "commands"
+    subprocess.run(
+        [
+            "bash",
+            "-c",
+            'source "$1"; '
+            "INSTALL_LOCKED_THIRD_PARTY_ONLY=true USE_CI_DEPENDENCY_BASE=false install_from_sources; "
+            "INSTALL_LOCKED_THIRD_PARTY_ONLY=true USE_CI_DEPENDENCY_BASE=true install_from_sources; "
+            "INSTALL_LOCKED_THIRD_PARTY_ONLY=false USE_CI_DEPENDENCY_BASE=true install_from_sources",
+            "bash",
+            str(image_scripts / INSTALLER.name),
+        ],
+        cwd=tmp_path,
+        env={**_build_environment(bin_dir), "COMMAND_LOG": str(log)},
+        check=True,
+    )
+    syncs = [args for args in _read_commands(log) if args[:2] == ["uv", "sync"]]
+    # Each preinstall runs a dry run and a sync. The checkout runs just the final sync.
+    assert [
+        [args[i + 1] for i, arg in enumerate(args) if arg == "--no-install-package"] for args in syncs
+    ] == [[], [], ["uv", "pip"], ["uv", "pip"], []]
+
+
 @pytest.mark.parametrize("build_argument", [None, "", "3.14", "3.14.2"])
 @pytest.mark.parametrize(
     ("probe_exit", "filtered"),

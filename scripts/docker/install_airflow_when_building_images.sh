@@ -173,6 +173,10 @@ function install_from_sources() {
             return
         fi
         extra_sync_flags="${extra_sync_flags} --no-install-workspace"
+        # An older dependency base can pin a uv too old to sync the current checkout.
+        if [[ ${USE_CI_DEPENDENCY_BASE:-false} == "true" ]]; then
+            extra_sync_flags="${extra_sync_flags} --no-install-package uv --no-install-package pip"
+        fi
     fi
     if [[ "${UPGRADE_RANDOM_INDICATOR_STRING=}" != "" ]]; then
         if [[ ${PACKAGING_TOOL_CMD} == "pip" ]]; then
@@ -219,7 +223,7 @@ function install_from_sources() {
         # the installation that adds the workspace packages does that later.
         if [[ ${INSTALL_LOCKED_THIRD_PARTY_ONLY=} == "true" ]] && ! "${frozen_sync[@]}" --dry-run; then
             echo
-            echo "${COLOR_YELLOW}uv.lock does not match the dependency manifests; skipping the locked third-party installation.${COLOR_RESET}"
+            echo "${COLOR_YELLOW}The uv sync dry run failed. Skipping the locked third-party installation.${COLOR_RESET}"
             echo
             return
         fi
@@ -231,7 +235,7 @@ function install_from_sources() {
             set +x
             if [[ ${INSTALL_LOCKED_THIRD_PARTY_ONLY=} == "true" ]]; then
                 echo
-                echo "${COLOR_RED}Failing because the locked third-party installation failed although uv.lock matches the dependency manifests.${COLOR_RESET}"
+                echo "${COLOR_RED}The locked third-party installation failed after a successful dry run.${COLOR_RESET}"
                 echo
                 exit 1
             fi

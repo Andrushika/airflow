@@ -17,11 +17,15 @@
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
+import tempfile
+from collections.abc import Iterator
 from copy import deepcopy
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -101,6 +105,7 @@ from airflow_breeze.utils.docker_command_utils import (
     report_unused_ci_images,
     warm_up_docker_builder,
 )
+from airflow_breeze.utils.environment_check import is_ci_environment
 from airflow_breeze.utils.github import download_artifact_from_pr, download_artifact_from_run_id
 from airflow_breeze.utils.image import run_pull_image, run_pull_in_parallel
 from airflow_breeze.utils.mark_image_as_refreshed import mark_image_as_rebuilt
@@ -888,6 +893,102 @@ def confirm_build_if_sources_changed(build_ci_params: BuildCiParams) -> bool:
         sys.exit(1)
 
 
+def write_ci_dependency_manifests(revision: str, manifests_dir: Path) -> None:
+    # Read raw blobs so checkout filters and local replacement refs cannot change the manifests.
+    # Older Git ignores GIT_NO_LAZY_FETCH, so also block every transport.
+    def run_git(*args: str, stdin: bytes | None = None) -> bytes:
+        return run_command(
+            ["git", *args],
+            cwd=AIRFLOW_ROOT_PATH,
+            env={"GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
+            input=stdin,
+            capture_output=True,
+            verbose_override=False,
+            no_output_dump_on_exception=True,
+        ).stdout
+
+    try:
+        if run_git("rev-parse", "--verify", f"{revision}^{{commit}}").strip() != revision.lower().encode():
+            raise click.ClickException(f"CI dependency base {revision} is not a commit.")
+        # Unlike the Dockerfile.ci stage, this reads the full Git tree and rejects symlinks.
+        manifest_oids = {}
+        for entry in run_git("ls-tree", "-rz", revision).split(b"\0")[:-1]:
+            metadata, name = entry.split(b"\t", 1)
+            if name != b"uv.lock" and name.rsplit(b"/", 1)[-1] != b"pyproject.toml":
+                continue
+            mode, _, oid = metadata.split()
+            path = Path(os.fsdecode(name))
+            if mode not in (b"100644", b"100755") or path.is_absolute() or ".." in path.parts:
+                raise click.ClickException(f"Invalid dependency manifest {path} at {revision}.")
+            manifest_oids[path] = oid
+        for required in ("pyproject.toml", "uv.lock"):
+            if Path(required) not in manifest_oids:
+                raise click.ClickException(f"Missing {required} at {revision}.")
+        blobs = io.BytesIO(run_git("cat-file", "--batch", stdin=b"\n".join(manifest_oids.values()) + b"\n"))
+    except subprocess.CalledProcessError as error:
+        raise click.ClickException(
+            f"Cannot read CI dependencies at {revision}: {error.stderr.decode(errors='replace').strip()}"
+        ) from error
+    # BuildKit includes permissions in the cache key. Different shells may have different umasks.
+    # Create each Git directory once. Case-insensitive filesystems may alias distinct paths.
+    for parent in sorted({parent for path in manifest_oids for parent in path.parents}):
+        directory = manifests_dir / parent
+        directory.mkdir(exist_ok=directory == manifests_dir)
+        directory.chmod(0o755)
+    for path, oid in manifest_oids.items():
+        # Missing objects produce a two-field response and a successful exit from --batch.
+        header = blobs.readline().split()
+        if len(header) != 3 or header[:2] != [oid, b"blob"]:
+            raise click.ClickException(f"Cannot read {path} at {revision} locally.")
+        target = manifests_dir / path
+        with target.open("xb") as stream:
+            stream.write(blobs.read(int(header[2])))
+        target.chmod(0o644)
+        blobs.read(1)  # The newline after each blob is outside the advertised size.
+
+
+@contextlib.contextmanager
+def get_ci_dependency_build_args(params: BuildCiParams) -> Iterator[list[str]]:
+    """Override Dockerfile.ci's dependency-manifests stage only for local, locked builds."""
+    revision = os.environ.get("BREEZE_CI_DEPENDENCY_BASE")
+    if (
+        not revision
+        or params.push
+        or params.docker_cache == "disabled"
+        # Implicit builds such as breeze shell do not parse --docker-cache.
+        or os.environ.get("DOCKER_CACHE") == "disabled"
+        or params.upgrade_to_newer_dependencies
+        or is_ci_environment()
+    ):
+        yield []
+        return
+    if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", revision, re.IGNORECASE):
+        raise click.ClickException(
+            f"BREEZE_CI_DEPENDENCY_BASE must be a full local Git commit SHA, got {revision!r}."
+        )
+    with contextlib.ExitStack() as stack:
+        if get_dry_run():
+            context = f"<manifests at {revision}>"
+        else:
+            try:
+                # TMPDIR may be inside a directory included by COPY . in Dockerfile.ci.
+                BUILD_CACHE_PATH.mkdir(exist_ok=True)
+                context = stack.enter_context(
+                    tempfile.TemporaryDirectory(prefix="ci-dependency-base-", dir=BUILD_CACHE_PATH)
+                )
+                write_ci_dependency_manifests(revision, Path(context) / "dependency-manifests")
+            except OSError as error:
+                raise click.ClickException(
+                    f"Cannot prepare CI dependency base {revision}: {error}"
+                ) from error
+        yield [
+            "--build-context",
+            f"dependency-manifests={context}",
+            "--build-arg",
+            "USE_CI_DEPENDENCY_BASE=true",
+        ]
+
+
 def run_build_ci_image(
     ci_image_params: BuildCiParams,
     param_description: str,
@@ -931,26 +1032,40 @@ def run_build_ci_image(
         )
     else:
         env = get_docker_build_env(ci_image_params)
-        process = subprocess.run(
-            [
-                sys.executable,
-                os.fspath(AIRFLOW_ROOT_PATH / "scripts" / "ci" / "prek" / "update_providers_dependencies.py"),
-            ],
-            check=False,
-        )
-        if process.returncode != 0:
-            sys.exit(process.returncode)
-        get_console(output=output).print(f"\n[info]Building CI Image for {param_description}\n")
-        build_command_result = run_command(
-            prepare_docker_build_command(
-                image_params=ci_image_params,
-            ),
-            cwd=AIRFLOW_ROOT_PATH,
-            text=True,
-            check=False,
-            env=env,
-            output=output,
-        )
+        try:
+            with get_ci_dependency_build_args(ci_image_params) as dependency_base_args:
+                process = subprocess.run(
+                    [
+                        sys.executable,
+                        os.fspath(
+                            AIRFLOW_ROOT_PATH / "scripts" / "ci" / "prek" / "update_providers_dependencies.py"
+                        ),
+                    ],
+                    check=False,
+                )
+                if process.returncode != 0:
+                    sys.exit(process.returncode)
+                get_console(output=output).print(f"\n[info]Building CI Image for {param_description}\n")
+                command = prepare_docker_build_command(image_params=ci_image_params)
+                build_command_result = run_command(
+                    [*command, *dependency_base_args],
+                    cwd=AIRFLOW_ROOT_PATH,
+                    text=True,
+                    check=False,
+                    env=env,
+                    output=output,
+                )
+        except click.ClickException as error:
+            return error.exit_code, error.format_message()
+        if build_command_result.returncode != 0 and dependency_base_args:
+            # An incompatible dependency base should not trigger a dependency upgrade.
+            get_console(output=output).print(
+                f"[warning]Build with the CI dependency base exited with {build_command_result.returncode}. "
+                "Retrying with the checkout's own manifests.[/]"
+            )
+            build_command_result = run_command(
+                command, cwd=AIRFLOW_ROOT_PATH, text=True, check=False, env=env, output=output
+            )
         if build_command_result.returncode != 0 and not ci_image_params.upgrade_to_newer_dependencies:
             if ci_image_params.upgrade_on_failure:
                 ci_image_params.upgrade_to_newer_dependencies = True
