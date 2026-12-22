@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Overlay on Linux
+on: push
+permissions: {}
+jobs:
+  overlay:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm]
+        store: [default, containerd, classic]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - run: |
+          git init -q . && git fetch -q --depth 1 "https://github.com/${GITHUB_REPOSITORY}" "${GITHUB_SHA}" && git checkout -q FETCH_HEAD
+      - if: matrix.store != 'default'
+        run: |
+          v=$([ "${{ matrix.store }}" = containerd ] && echo true || echo false)
+          f=/etc/docker/daemon.json; [ -f $f ] || echo '{}' | sudo tee $f >/dev/null
+          jq --argjson v $v '.features["containerd-snapshotter"]=$v' $f > /tmp/d && sudo cp /tmp/d $f && sudo systemctl restart docker
+      - run: docker build -q -t overlay-test . && bash test.sh
