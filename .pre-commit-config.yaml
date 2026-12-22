@@ -2022,7 +2022,7 @@ repos:
         language: python
         entry: ./scripts/ci/prek/run_mypy_full_dist_local_venv_or_breeze_in_ci.py devel-common
         pass_filenames: false
-        files: ^.*\.py$
+        files: ^devel-common/.*\.py$
         require_serial: true
       - id: check-shared-mypy-hooks
         name: Every shared/<dist> has a mypy-shared-<dist> prek hook
