@@ -89,7 +89,6 @@ What the test gives
   store and the XComs of an earlier try are not carried over. ``run_task`` can know the number of
   instances of a mapped task. Then a ``map_index`` outside that number makes ``run_task`` raise
   ``ValueError`` before the run.
-* ``resume_from`` and ``event``: the rest of a deferred task. See `A deferrable task`_.
 * ``run_callbacks``: whether the callbacks, the emails and the listeners run. See
   `What leaves the test process`_.
 * ``previous_success``: the latest earlier run of the Dag that succeeded, for templates such as
@@ -259,8 +258,7 @@ A deferrable task
 -----------------
 
 ``run_task`` returns when the task defers. It does not run the trigger. To run the rest of the task,
-call ``run_task`` again with the result as ``resume_from``, and the payload that the trigger sends as
-``event``:
+call ``resume`` on the result with the payload that the trigger sends as ``event``:
 
 .. code-block:: python
 
@@ -288,15 +286,15 @@ call ``run_task`` again with the result as ``resume_from``, and the payload that
         waiting = run_task(op)
         assert waiting.state == "deferred", waiting.exception
 
-        result = run_task(op, resume_from=waiting, event={"status": "done"})
+        result = waiting.resume(event={"status": "done"})
         assert result.state == "success", result.exception
         assert result.return_value == "job-7"
 
-The second call continues the same try. It runs the method that the deferral names, with the arguments
-of the deferral and the event. The task has the inputs of the first call, such as ``upstream`` and
-``variables``, and the XComs and the task state that it stored before. So give only ``event`` and
-``run_callbacks`` with ``resume_from``. One result can be resumed many times, for example once with an
-event that reports success and once with an error. If the task defers again, resume the new result.
+``resume`` continues the same try. It runs the method that the deferral names, with the arguments of
+the deferral and the event. The task has the inputs of the ``run_task`` call, such as ``upstream``,
+``variables`` and ``run_callbacks``, and the XComs and the task state that it stored before. One result
+can be resumed many times, for example once with an event that reports success and once with an error. If
+the task defers again, resume the new result.
 
 The test decides what the event holds, so it does not show that the trigger sends such an event. Test
 the trigger in its own test. A trigger that fails or reaches the ``timeout`` of the deferral resumes

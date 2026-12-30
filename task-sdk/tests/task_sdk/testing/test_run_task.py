@@ -2623,10 +2623,8 @@ class SubmitThenFinish(BaseOperator):
 
 
 def test_deferred_task_resumes_with_the_event():
-    op = SubmitThenFinish(task_id="submit")
-
-    first = run_task(op)
-    second = run_task(op, resume_from=first, event={"status": "done", "at": LOGICAL_DATE})
+    first = run_task(SubmitThenFinish(task_id="submit"))
+    second = first.resume(event={"status": "done", "at": LOGICAL_DATE})
 
     assert second.state == TaskInstanceState.SUCCESS, second.exception
     assert second.return_value == {
@@ -2639,20 +2637,17 @@ def test_deferred_task_resumes_with_the_event():
 
 
 def test_resumed_task_can_defer_and_resume_again():
-    op = SubmitThenFinish(task_id="submit")
-
-    second = run_task(op, resume_from=run_task(op), event="again")
-    third = run_task(op, resume_from=second, event=None)
+    second = run_task(SubmitThenFinish(task_id="submit")).resume(event="again")
+    third = second.resume(event=None)
 
     assert second.state == TaskInstanceState.DEFERRED
     assert (third.return_value["job_id"], third.return_value["step"]) == ("job-7", "second")
 
 
 def test_one_deferral_can_resume_with_different_events():
-    op = SubmitThenFinish(task_id="submit")
-    first = run_task(op)
+    first = run_task(SubmitThenFinish(task_id="submit"))
 
-    results = [run_task(op, resume_from=first, event=event).return_value for event in ("done", "failed")]
+    results = [first.resume(event=event).return_value for event in ("done", "failed")]
 
     assert [(result["event"], result["attempt"]) for result in results] == [("done", 1), ("failed", 1)]
 
@@ -2701,7 +2696,7 @@ def test_resumed_task_continues_the_same_try(time_machine):
     )
     time_machine.shift(timedelta(days=1))
 
-    second = run_task(op, resume_from=first, event=None)
+    second = first.resume(event=None)
 
     assert second.state == TaskInstanceState.SUCCESS, second.exception
     assert second.return_value == first.xcoms["before"]
@@ -2717,9 +2712,7 @@ def test_resumed_task_keeps_the_dag_runs_it_triggered():
         def finish(self, context, event):
             return None
 
-    op = TriggerThenWait(task_id="trigger")
-
-    result = run_task(op, resume_from=run_task(op), event=None)
+    result = run_task(TriggerThenWait(task_id="trigger")).resume(event=None)
 
     assert [(run.dag_id, run.run_id) for run in result.triggered_dag_runs] == [("load", "monday")]
 
@@ -2749,36 +2742,51 @@ def test_class_an_operator_declares_is_loaded_from_its_deferral():
     first = run_task(op)
 
     assert first.deferral.next_kwargs == {"report": Report(rows=3)}
-    assert run_task(op, resume_from=first, event=None).return_value == 3
+    assert first.resume(event=None).return_value == 3
 
 
-@pytest.mark.parametrize(
-    ("get_kwargs", "message"),
-    [
-        pytest.param(
-            lambda first: {"resume_from": first}, "Give resume_from and event together", id="no-event"
-        ),
-        pytest.param(lambda first: {"event": "x"}, "Give resume_from and event together", id="no-result"),
-        pytest.param(
-            lambda first: {"resume_from": run_task(noop_task()), "event": "x"},
-            "resume_from is a run that did not defer: it ended in 'success'",
-            id="not-deferred",
-        ),
-        pytest.param(
-            lambda first: {"resume_from": run_task(SubmitThenFinish(task_id="other")), "event": "x"},
-            "resume_from is a run of task 'other' of Dag 'run_task', and this call runs task 'submit'",
-            id="other-task",
-        ),
-        pytest.param(
-            lambda first: {"resume_from": first, "event": "x", "try_number": 2, "variables": {}},
-            r"do not give \['try_number', 'variables'\] again",
-            id="inputs-given-again",
-        ),
-    ],
-)
-def test_resume_that_cannot_happen_is_rejected(get_kwargs, message):
-    op = SubmitThenFinish(task_id="submit")
-    kwargs = get_kwargs(run_task(op))
+@pytest.mark.parametrize("run_callbacks", [False, True])
+def test_resumed_task_calls_callbacks_only_when_the_first_call_does(run_callbacks):
+    calls = []
+    op = SubmitThenFinish(task_id="submit", on_success_callback=lambda context: calls.append("success"))
 
-    with pytest.raises(ValueError, match=message):
-        run_task(op, **kwargs)
+    result = run_task(op, run_callbacks=run_callbacks).resume(event="done")
+
+    assert result.state == TaskInstanceState.SUCCESS, result.exception
+    assert calls == (["success"] if run_callbacks else [])
+
+
+def test_resumed_task_outside_a_dag_finds_its_template_file(request):
+    class QueryThenReturn(BaseOperator):
+        template_fields = ("sql",)
+        template_ext = (".sql",)
+
+        def __init__(self, *, sql, **kwargs):
+            super().__init__(**kwargs)
+            self.sql = sql
+
+        def execute(self, context):
+            self.defer(trigger=TimeDeltaTrigger(timedelta(minutes=5)), method_name="finish")
+
+        def finish(self, context, event):
+            return self.sql
+
+    query = request.path.with_name("alone.sql")
+    query.write_text("SELECT '{{ ds }}'")
+    request.addfinalizer(query.unlink)
+    first = run_task(
+        QueryThenReturn(task_id="query", sql="alone.sql"), dag_run=DagRunInputs(logical_date=LOGICAL_DATE)
+    )
+
+    result = first.resume(event=None)
+
+    assert result.return_value == "SELECT '2026-03-05'"
+
+
+def test_task_that_did_not_defer_cannot_resume():
+    result = run_task(noop_task())
+
+    with pytest.raises(
+        ValueError, match="cannot resume, because it did not defer: it ended in state 'success'"
+    ):
+        result.resume(event="done")

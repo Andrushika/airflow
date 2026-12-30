@@ -93,7 +93,14 @@ from airflow.sdk.definitions.timetables.trigger import (
 from airflow.sdk.exceptions import AirflowSkipException, DownstreamTasksSkipped, ParamValidationError
 from airflow.sdk.execution_time.xcom import XCom
 from airflow.sdk.serde import deserialize
-from airflow.sdk.testing import DagRunInputs, TaskTestResult, _run_in_this_process, _run_task, run_task
+from airflow.sdk.testing import (
+    DagRunInputs,
+    TaskTestResult,
+    _resume_task,
+    _run_in_this_process,
+    _run_task,
+    run_task,
+)
 from airflow.triggers.base import TriggerEvent
 from airflow.utils.state import TaskInstanceState
 
@@ -1343,7 +1350,6 @@ def run_scenario(
         for conn_id, host in kwargs.pop("connections", {}).items()
     ]
     dag_run = attrs.evolve(kwargs.pop("dag_run", DEFAULT_DAG_RUN), **(run_values or {}))
-    inputs = resume or {"connections": connections, "dag_run": dag_run, **kwargs}
     apis: list[RunTaskExecutionAPI] = []
 
     def launch_and_keep_api(ti, operator, api):
@@ -1351,7 +1357,10 @@ def run_scenario(
         return launch(ti, operator, api)
 
     with time_machine.travel(now, tick=False):
-        result = _run_task(op, launch_and_keep_api, **inputs)
+        if resume:
+            result = _resume_task(launch=launch_and_keep_api, **resume)
+        else:
+            result = _run_task(op, launch_and_keep_api, connections=connections, dag_run=dag_run, **kwargs)
     return result, apis[0]
 
 
@@ -1717,7 +1726,7 @@ def test_resumed_task_matches_server(
     session.commit()
     first, _ = run_scenario(build, None, _run_in_this_process)
     later = NOW + timedelta(days=1)
-    resume = {"resume_from": first, "event": event, "now": later}
+    resume = {"first": first, "event": event, "now": later}
 
     in_memory = run_in_memory(build, **resume)
     in_process, _ = run_scenario(build, None, _run_in_this_process, **resume)

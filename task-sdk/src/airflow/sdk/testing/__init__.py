@@ -120,6 +120,7 @@ _SECRETS_BACKEND_ENV_OPTIONS = tuple(
     f"AIRFLOW__{section.upper()}__{key.upper()}" for section, key in CUSTOM_BACKEND_CONFIG_KEYS.values()
 )
 _PREVIOUS_SUCCESS_KEYS = frozenset(PrevSuccessfulDagRunResponse.model_fields)
+_Launch = Callable[[TaskInstance, BaseOperator | MappedOperator, RunTaskExecutionAPI], BaseException | None]
 
 
 @attrs.define(frozen=True)
@@ -217,7 +218,7 @@ class TaskTestResult:
         does not allow runs that a task triggers or rejects the run id, logical date or conf, or when a
         run with that run id exists from before. ``run_task`` cannot see these cases, so it records each
         request as if none of them holds.
-    :param deferral: The deferral the task asked for, if it deferred.
+    :param deferral: The deferral the task asked for, if it deferred. ``resume`` runs the rest of the task.
     :param reschedule_date: When a sensor in reschedule mode asked to run again, if it did.
     :param missing_inputs: Each Variable, Connection and XCom of another task that the task asked for in this
         call and did not find, as the input of ``run_task`` that gives it, such as ``"variables['region']"``.
@@ -241,6 +242,18 @@ class TaskTestResult:
     reschedule_date: datetime | None = None
     missing_inputs: list[str] = attrs.field(factory=list)
     _attempt: _Attempt | None = attrs.field(default=None, repr=False, eq=False, alias="_attempt")
+
+    def resume(self, *, event: Any) -> TaskTestResult:
+        """
+        Run the rest of a task that deferred, as when its trigger fires, and return the new result.
+
+        The task continues the same try with the method that its deferral names. It has the inputs and the
+        ``run_callbacks`` of the call that gave this result, and what it stored before. This result does not
+        change, so it can be resumed again with another event.
+
+        :param event: The payload of the event that the trigger fires.
+        """
+        return _resume_task(self, _run_in_this_process, event)
 
 
 @attrs.define(frozen=True, kw_only=True)
@@ -312,8 +325,6 @@ def run_task(
     previous_success: Mapping[str, datetime] | None = None,
     map_index: int = -1,
     try_number: int = 1,
-    resume_from: TaskTestResult | None = None,
-    event: Any = NOTSET,
     run_callbacks: bool = False,
 ) -> TaskTestResult:
     """
@@ -361,10 +372,6 @@ def run_task(
     :param map_index: The map index of the task instance to run, for a mapped task or a task in a
         mapped task group. When ``run_task`` knows the number of instances, it must be below that number.
     :param try_number: The attempt to run, which decides between ``up_for_retry`` and ``failed``.
-    :param resume_from: The result of the call in which this task deferred. The task then continues the same
-        try with the method that its deferral names. It has the inputs of that call and what it stored
-        before, so give only ``event`` and ``run_callbacks`` with it.
-    :param event: The payload of the event that the trigger fires, which ``resume_from`` needs.
     :param run_callbacks: Whether to run the ``on_*_callback`` functions of the task, to send its failure and
         retry emails and to call the listeners.
     """
@@ -381,8 +388,6 @@ def run_task(
             previous_success=previous_success,
             map_index=map_index,
             try_number=try_number,
-            resume_from=resume_from,
-            event=event,
             run_callbacks=run_callbacks,
         )
 
@@ -430,31 +435,60 @@ def _run_in_this_process(
 @attrs.define(frozen=True)
 class _Attempt:
     """
-    A try of a task instance. A task that defers continues it in another call of ``run_task``.
+    A try of a task instance. ``TaskTestResult.resume`` continues the try of a task that deferred.
 
+    :param operator: The task.
+    :param dag_file: The file of its Dag.
     :param ti: The task instance.
     :param api: The API that answers its requests.
     :param finished: The tasks whose return values the test gives.
+    :param run_callbacks: Whether the try notifies anyone.
     """
 
+    operator: BaseOperator | MappedOperator
+    dag_file: str
     ti: TaskInstance
     api: RunTaskExecutionAPI
     finished: frozenset[str]
+    run_callbacks: bool
 
 
 def _run_task(
     task: BaseOperator | MappedOperator | XComArg,
-    launch: Callable[
-        [TaskInstance, BaseOperator | MappedOperator, RunTaskExecutionAPI], BaseException | None
-    ],
-    *,
-    resume_from: TaskTestResult | None = None,
-    event: Any = NOTSET,
-    run_callbacks: bool = False,
+    launch: _Launch,
     **inputs: Any,
 ) -> TaskTestResult:
+    """Run the task instance as ``run_task`` does, started by ``launch``."""
+    operator = _get_operator(task)
+    attempt, upstream_xcoms = _create_attempt(operator, cast("DAG", operator.get_dag()), **inputs)
+    return _run_attempt(attempt, launch, upstream_xcoms)
+
+
+def _resume_task(
+    first: TaskTestResult,
+    launch: _Launch,
+    event: Any,
+) -> TaskTestResult:
+    """Run the rest of the try that ``first`` left at a deferral, started by ``launch``."""
+    attempt = first._attempt
+    if attempt is None or first.deferral is None:
+        raise ValueError(
+            f"Task {first.task_id!r} cannot resume, because it did not defer: "
+            f"it ended in state {first.state.value!r}"
+        )
+    next_kwargs = cast("dict", serialize({**first.deferral.next_kwargs, "event": event}))
+    api = attempt.api.build_resumed(first.deferral.next_method, next_kwargs)
+    with _put_in_a_dag(attempt.operator, attempt.dag_file):
+        return _run_attempt(attrs.evolve(attempt, api=api), launch, {})
+
+
+def _run_attempt(
+    attempt: _Attempt,
+    launch: _Launch,
+    upstream_xcoms: Mapping[tuple[str, int, str], Any],
+) -> TaskTestResult:
     """
-    Run the task instance as ``run_task`` does, started by ``launch``, and read the result from the API.
+    Store the XComs, run the task instance, and read the result from the API.
 
     ``launch`` starts the task instance with a client of the in-memory API, waits for it to end, and
     returns the exception the task raised. No request carries that exception, so a launcher that runs the
@@ -462,18 +496,8 @@ def _run_task(
     """
     if threading.current_thread() is not threading.main_thread():
         raise RuntimeError("run_task must be called from the main thread")
-    operator = _get_operator(task)
+    operator, ti, api = attempt.operator, attempt.ti, attempt.api
     dag = cast("DAG", operator.get_dag())
-    if (resume_from is None) != isinstance(event, ArgNotSet):
-        raise ValueError(
-            "Give resume_from and event together: the task resumes with the event of its trigger"
-        )
-    upstream_xcoms: Mapping[tuple[str, int, str], Any] = {}
-    if resume_from is None:
-        attempt, upstream_xcoms = _create_attempt(operator, dag, **inputs)
-    else:
-        attempt = _resume_attempt(operator, resume_from, event, inputs)
-    ti, api = attempt.ti, attempt.api
     try:
         with _restore_secrets_masker(), _isolate_environment() as removed_environment_variables:
             for (task_id, index, key), value in upstream_xcoms.items():
@@ -481,7 +505,7 @@ def _run_task(
                 api.xcoms[ti.dag_id, ti.run_id, task_id, key, index] = XCom._store(
                     coordinate, index, key, value
                 )
-            with _notify_nobody(run_callbacks):
+            with _notify_nobody(attempt.run_callbacks):
                 exception = launch(ti, operator, api)
             update = api.state_updates[-1]
             try:
@@ -517,7 +541,7 @@ def _run_task(
                 if unknown
                 else "Give each to run_task, also when its value is None."
             ),
-            stacklevel=3,
+            stacklevel=4,
         )
     return TaskTestResult(
         state=TaskInstanceState(update.state),
@@ -573,25 +597,6 @@ def _build_deferral(update: TIDeferredStatePayload) -> DeferralRecord:
     )
 
 
-def _resume_attempt(
-    operator: BaseOperator | MappedOperator, first: TaskTestResult, event: Any, inputs: Mapping[str, Any]
-) -> _Attempt:
-    """Return the try that ``first`` left at a deferral, as it is when the event of the trigger arrives."""
-    defaults = cast("dict[str, Any]", run_task.__kwdefaults__)
-    if given := sorted(name for name, value in inputs.items() if value != defaults[name]):
-        raise ValueError(f"The task resumes with the inputs of its first call, so do not give {given} again")
-    if first.deferral is None:
-        raise ValueError(f"resume_from is a run that did not defer: it ended in {first.state.value!r}")
-    attempt = cast("_Attempt", first._attempt)
-    if (attempt.ti.dag_id, attempt.ti.task_id) != (operator.dag_id, operator.task_id):
-        raise ValueError(
-            f"resume_from is a run of task {attempt.ti.task_id!r} of Dag {attempt.ti.dag_id!r}, and this call "
-            f"runs task {operator.task_id!r} of Dag {operator.dag_id!r}"
-        )
-    next_kwargs = cast("dict", serialize({**first.deferral.next_kwargs, "event": event}))
-    return attrs.evolve(attempt, api=attempt.api.build_resumed(first.deferral.next_method, next_kwargs))
-
-
 def _create_attempt(
     operator: BaseOperator | MappedOperator,
     dag: DAG,
@@ -604,6 +609,7 @@ def _create_attempt(
     previous_success: Mapping[str, datetime] | None = None,
     map_index: int = -1,
     try_number: int = 1,
+    run_callbacks: bool = False,
 ) -> tuple[_Attempt, Mapping[tuple[str, int, str], Any]]:
     """Return a new try in the run that the inputs describe, and the XComs to store before it starts."""
     if dag_run is None:
@@ -695,7 +701,15 @@ def _create_attempt(
         dag_version_id=uuid7(),
         queue=operator.queue,
     )
-    return _Attempt(ti=ti, api=api, finished=state.finished), state.xcoms
+    attempt = _Attempt(
+        operator=operator,
+        dag_file=dag.fileloc,
+        ti=ti,
+        api=api,
+        finished=state.finished,
+        run_callbacks=run_callbacks,
+    )
+    return attempt, state.xcoms
 
 
 def _infer_manual_data_interval(timetable: object, logical_date: datetime) -> tuple[datetime, datetime]:
