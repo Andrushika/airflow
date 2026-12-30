@@ -2887,7 +2887,7 @@ class InProcessTestSupervisor(ActivitySubprocess):
                 task=task,
                 _ti_context_from_server=ti_context,
                 max_tries=ti_context.max_tries,
-                start_date=start_date,
+                start_date=ti_context.start_date or start_date,
                 state=TaskInstanceState.RUNNING,
             )
 

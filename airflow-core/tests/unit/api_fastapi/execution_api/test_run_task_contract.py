@@ -33,21 +33,15 @@ import re
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import UnionType
-from typing import Annotated, Any, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Any
 
 import attrs
-import httpx2
 import pendulum
 import pytest
 import time_machine
-from fastapi.openapi.utils import get_openapi
-from fastapi.routing import APIRoute, iter_route_contexts
-from pydantic import BaseModel
 from sqlalchemy import delete, select
 
 from airflow.api_fastapi.core_api.datamodels.dag_run import TriggerDAGRunPostBody
-from airflow.api_fastapi.execution_api.routes import execution_api_router
 from airflow.assets.manager import AssetManager
 from airflow.configuration import conf as core_conf
 from airflow.jobs.job import Job
@@ -81,7 +75,7 @@ from airflow.sdk import (
     task,
     task_group,
 )
-from airflow.sdk.api.datamodels._generated import DagRun, DagRunState, DagRunType
+from airflow.sdk.api.datamodels._generated import DagRunState, DagRunType
 from airflow.sdk.definitions.timetables.assets import (
     AssetAndTimeSchedule,
     AssetOrTimeSchedule,
@@ -100,18 +94,22 @@ from airflow.sdk.exceptions import AirflowSkipException, DownstreamTasksSkipped,
 from airflow.sdk.execution_time.xcom import XCom
 from airflow.sdk.serde import deserialize
 from airflow.sdk.testing import DagRunInputs, TaskTestResult, _run_in_this_process, _run_task, run_task
-from airflow.sdk.testing._execution_api import REFUSED_ROUTES, ROUTES, InMemoryExecutionAPI
+from airflow.triggers.base import TriggerEvent
 from airflow.utils.state import TaskInstanceState
 
 from tests_common.test_utils.config import conf_vars
 from tests_common.test_utils.db import clear_db_connections, clear_db_variables
 from tests_common.test_utils.mock_executor import MockExecutor
 
+if TYPE_CHECKING:
+    from airflow.sdk.testing._execution_api import RunTaskExecutionAPI
+
 pytestmark = pytest.mark.db_test
 
 LOGICAL_DATE = datetime(2026, 3, 5, tzinfo=UTC)
 NOW = datetime(2026, 3, 5, 8, 30, tzinfo=UTC)
 DEFAULT_DAG_RUN = DagRunInputs(logical_date=LOGICAL_DATE)
+REJECTED_REQUEST = re.compile(r"(\w+): \{'status_code': (\d+), ")
 
 
 class Wait(BaseOperator):
@@ -615,7 +613,7 @@ def retry_oversized_mapping_return():
 
     op = producer()
     consume.expand(value=op)
-    return op, {}
+    return op, {"run_callbacks": True}
 
 
 def write_xcom_to_unmapped_slot():
@@ -648,7 +646,7 @@ def read_store_in_success_callback():
         task_state_store.set("checkpoint", "saved")
         return "done"
 
-    return save(), {}
+    return save(), {"run_callbacks": True}
 
 
 def emit_undeclared_alias():
@@ -947,19 +945,6 @@ def read_other_key_of_upstream():
 
     push() >> (op := read())
     return op, {"upstream": {"push": "done"}, "upstream_xcoms": {("push", "report"): {"pages": 2}}}
-
-
-def read_own_xcom_with_prior_dates():
-    @task
-    def push():
-        return "done"
-
-    @task
-    def read(ti):
-        return ti.xcom_pull(task_ids="push", map_indexes=-1, include_prior_dates=True)
-
-    push() >> (op := read())
-    return op, {"upstream": {"push": "done"}}
 
 
 def read_run(dag_run):
@@ -1281,7 +1266,6 @@ SCENARIOS = [
     nested_groups,
     chain_in_nested_groups,
     read_other_key_of_upstream,
-    read_own_xcom_with_prior_dates,
     read_scheduled_run,
     read_backfill_run,
     latest_only_in_scheduled_run,
@@ -1340,13 +1324,17 @@ def get_stable_exception(name: str, text: str, run_id: str) -> tuple[str, str]:
     Return the class name and text of an exception, with the quoted id of its own run replaced.
 
     The server run and the in-memory run of a scenario have different run ids, and a message can name it.
+    The error of a rejected request is reduced to its kind and status code, as the in-memory version does not
+    repeat the text of the server.
     """
+    if rejected := REJECTED_REQUEST.match(text):
+        text = f"{rejected[1]} {rejected[2]}"
     return name, text.replace(repr(run_id), "'<run_id>'")
 
 
 def run_scenario(
-    build, run_values: dict[str, Any] | None, launch: Callable
-) -> tuple[TaskTestResult, InMemoryExecutionAPI]:
+    build, run_values: dict[str, Any] | None, launch: Callable, *, now: datetime = NOW, **resume: Any
+) -> tuple[TaskTestResult, RunTaskExecutionAPI]:
     """Run the task of the scenario through ``run_task``, started by ``launch``, and return its API too."""
     with DAG("contract", params={"limit": 10}, **DAG_KWARGS.get(build, {"schedule": None})):
         op, kwargs = build()
@@ -1355,20 +1343,21 @@ def run_scenario(
         for conn_id, host in kwargs.pop("connections", {}).items()
     ]
     dag_run = attrs.evolve(kwargs.pop("dag_run", DEFAULT_DAG_RUN), **(run_values or {}))
-    apis: list[InMemoryExecutionAPI] = []
+    inputs = resume or {"connections": connections, "dag_run": dag_run, **kwargs}
+    apis: list[RunTaskExecutionAPI] = []
 
     def launch_and_keep_api(ti, operator, api):
         apis.append(api)
         return launch(ti, operator, api)
 
-    with time_machine.travel(NOW, tick=False):
-        result = _run_task(op, launch_and_keep_api, connections=connections, dag_run=dag_run, **kwargs)
+    with time_machine.travel(now, tick=False):
+        result = _run_task(op, launch_and_keep_api, **inputs)
     return result, apis[0]
 
 
 def run_in_child_process(
-    build, run_values: dict[str, Any] | None, dag_file: Path, run_in_task_process
-) -> tuple[TaskTestResult, tuple[str, str], InMemoryExecutionAPI]:
+    build, run_values: dict[str, Any] | None, dag_file: Path, run_in_task_process, **resume: Any
+) -> tuple[TaskTestResult, tuple[str, str], RunTaskExecutionAPI]:
     """
     Run the task of the scenario through ``run_task``, in a task process under a supervisor.
 
@@ -1380,12 +1369,12 @@ def run_in_child_process(
         errors.append(run_in_task_process(ti, dag_file, api.build_client()))
         return None
 
-    result, api = run_scenario(build, run_values, launch)
+    result, api = run_scenario(build, run_values, launch, **resume)
     return result, errors[0], api
 
 
-def run_in_memory(build, run_values: dict[str, Any] | None = None) -> dict[str, Any]:
-    result, api = run_scenario(build, run_values, _run_in_this_process)
+def run_in_memory(build, run_values: dict[str, Any] | None = None, **resume: Any) -> dict[str, Any]:
+    result, api = run_scenario(build, run_values, _run_in_this_process, **resume)
     run_id = api.run_context.dag_run.run_id
     deferral = result.deferral
     return {
@@ -1431,8 +1420,8 @@ def write_dag_file(folder: Path, builder: Callable, *args: Any) -> Path:
     return path
 
 
-def run_in_worker(ti, session, dag_file: Path, run_on_worker) -> tuple[str, str]:
-    with time_machine.travel(NOW, tick=False):
+def run_in_worker(ti, session, dag_file: Path, run_on_worker, now: datetime = NOW) -> tuple[str, str]:
+    with time_machine.travel(now, tick=False):
         error = run_on_worker(ti, dag_file)
     session.expire_all()
     return error
@@ -1533,10 +1522,12 @@ def create_asset_triggered_run(dag_maker, triggering_asset_events):
     return session.scalars(select(DagRunModel).where(DagRunModel.dag_id == dag_maker.dag.dag_id)).one()
 
 
-def run_on_server(operator, dag_run, ti, session, dag_file: Path, run_on_worker) -> dict[str, Any]:
+def run_on_server(
+    operator, dag_run, ti, session, dag_file: Path, run_on_worker, now: datetime = NOW
+) -> dict[str, Any]:
     # A retry gives the task instance a new id, and the rows of this try keep the old one.
     ti_id = ti.id
-    error = run_in_worker(ti, session, dag_file, run_on_worker)
+    error = run_in_worker(ti, session, dag_file, run_on_worker, now)
     rows = session.scalars(select(XComModelV2).where(XComModelV2.task_instance_id == ti.id)).all()
     after = {(t.task_id, t.map_index): t for t in dag_run.get_task_instances(session=session)}
     ran = after[ti.task_id, ti.map_index]
@@ -1546,7 +1537,10 @@ def run_on_server(operator, dag_run, ti, session, dag_file: Path, run_on_worker)
     trigger = session.get(Trigger, ran.trigger_id) if ran.trigger_id else None
     return {
         "state": ran.state,
-        "xcoms": {row.key: deserialize(row.value) for row in rows},
+        # The server stores the external_clear_target of a success as an XCom, for its own use.
+        "xcoms": {
+            row.key: deserialize(row.value) for row in rows if row.key != "_airflow_external_clear_target"
+        },
         "exception": get_stable_exception(*error, dag_run.run_id),
         "skipped": sorted(
             task_id
@@ -1659,6 +1653,81 @@ def test_child_process_matches_in_process(build, dag_maker, tmp_path, run_in_tas
     assert attrs.evolve(in_child, exception=None) == attrs.evolve(in_process, exception=None)
 
 
+class SubmitThenFinish(BaseOperator):
+    def __init__(self, *, job="job-1", method_name="finish", **kwargs):
+        super().__init__(**kwargs)
+        self.job = job
+        self.method_name = method_name
+
+    def execute(self, context):
+        context["ti"].xcom_push(key="job_id", value=self.job)
+        context["task_state_store"].set("attempt", 1)
+        SDKVariable.set("submitted", self.job)
+        self.wait_for({"submitted": LOGICAL_DATE})
+
+    def wait_for(self, step):
+        self.defer(
+            trigger=TimeDeltaTrigger(timedelta(minutes=5)),
+            method_name=self.method_name,
+            kwargs={"step": step},
+        )
+
+    def finish(self, context, step, event):
+        if event == "again":
+            self.wait_for("second")
+        return [
+            context["ti"].xcom_pull(task_ids=self.task_id, map_indexes=context["ti"].map_index, key="job_id"),
+            context["task_state_store"].get("attempt"),
+            step,
+            event,
+            context["ti"].start_date,
+        ]
+
+
+def submit_then_finish():
+    return SubmitThenFinish(task_id="submit"), {}
+
+
+def submit_one_of_two():
+    return SubmitThenFinish.partial(task_id="submit").expand(job=["a", "b"]), {"map_index": 1}
+
+
+def submit_then_call_a_method_that_does_not_exist():
+    return SubmitThenFinish(task_id="submit", method_name="nope"), {}
+
+
+@pytest.mark.parametrize(
+    ("build", "event"),
+    [
+        pytest.param(submit_then_finish, {"status": "done", "at": NOW}, id="event"),
+        pytest.param(submit_then_finish, None, id="event-with-no-payload"),
+        pytest.param(submit_then_finish, "again", id="defer-again"),
+        pytest.param(submit_one_of_two, "done", id="mapped"),
+        pytest.param(submit_then_call_a_method_that_does_not_exist, "done", id="no-such-method"),
+    ],
+)
+def test_resumed_task_matches_server(
+    build, event, dag_maker, session, tmp_path, run_on_worker, run_in_task_process
+):
+    dag_file = write_dag_file(tmp_path, build_dag, build)
+    operator, dag_run, ti = create_server_run(build, dag_maker, session, dag_file, run_on_worker)
+    run_in_worker(ti, session, dag_file, run_on_worker)
+    Trigger.submit_event(ti.trigger_id, TriggerEvent(event), session=session)
+    ti.state = TaskInstanceState.QUEUED
+    session.commit()
+    first, _ = run_scenario(build, None, _run_in_this_process)
+    later = NOW + timedelta(days=1)
+    resume = {"resume_from": first, "event": event, "now": later}
+
+    in_memory = run_in_memory(build, **resume)
+    in_process, _ = run_scenario(build, None, _run_in_this_process, **resume)
+    in_child, child_error, _ = run_in_child_process(build, None, dag_file, run_in_task_process, **resume)
+
+    assert in_memory == run_on_server(operator, dag_run, ti, session, dag_file, run_on_worker, later)
+    assert child_error == (type(in_process.exception).__name__, str(in_process.exception))
+    assert attrs.evolve(in_child, exception=None) == attrs.evolve(in_process, exception=None)
+
+
 # When conf does not override params, the task runner does not validate conf, but airflow-core still
 # refuses to create the run.
 @pytest.mark.parametrize("conf_overrides_params", ["True", "False"])
@@ -1722,10 +1791,18 @@ XCOM_ROUTE = "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}"
     [
         pytest.param(pull_from_other_run, "this", "earlier", f"{XCOM_ROUTE}/slice", id="other-run"),
         pytest.param(
-            pull_every_prior_date, "this", ["earlier", "this"], f"{XCOM_ROUTE}/slice", id="every-prior-date"
+            pull_every_prior_date,
+            "this",
+            ["earlier", "this"],
+            f"{XCOM_ROUTE}/slice with include_prior_dates",
+            id="every-prior-date",
         ),
         pytest.param(
-            pull_prior_date_not_in_this_run, None, "earlier", XCOM_ROUTE, id="prior-date-not-in-this-run"
+            pull_prior_date_not_in_this_run,
+            None,
+            "earlier",
+            f"{XCOM_ROUTE} with include_prior_dates",
+            id="prior-date-not-in-this-run",
         ),
     ],
 )
@@ -1752,106 +1829,5 @@ def test_read_of_another_run_is_refused_in_memory(
     with pytest.raises(NotImplementedError) as refused:
         run_task(in_memory_op, upstream={"push": this_run}, dag_run=DagRunInputs(logical_date=LOGICAL_DATE))
     assert str(refused.value) == (
-        f"run_task does not support a task that reads an XCom of another Dag run (Execution API request: {route})"
+        f"run_task does not support a task that asks for data of another Dag run (Execution API request: {route})"
     )
-
-
-def test_every_answered_route_has_a_scenario(tmp_path, run_in_task_process):
-    answered: set[str] = set()
-
-    # A scenario with a schedule needs the dates of a real run, and reaches no route the others miss.
-    for build in SCENARIOS:
-        if build not in DAG_KWARGS:
-            folder = tmp_path / build.__name__
-            folder.mkdir()
-            _, in_process = run_scenario(build, None, _run_in_this_process)
-            *_, in_child = run_in_child_process(
-                build, None, write_dag_file(folder, build_dag, build), run_in_task_process
-            )
-            answered |= in_process.answered_routes | in_child.answered_routes
-
-    assert answered == ROUTES.keys()
-
-
-def get_body_shape(annotation: Any) -> Any:
-    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
-        return annotation.__name__
-    if get_origin(annotation) is Annotated:
-        return get_body_shape(get_args(annotation)[0])
-    if get_origin(annotation) in (Union, UnionType):
-        return frozenset(map(get_body_shape, get_args(annotation)))
-    return annotation
-
-
-def get_task_routes() -> dict[str, tuple[set[str], Any]]:
-    contexts = [
-        context
-        for context in iter_route_contexts(list(execution_api_router.routes))
-        if isinstance(context.original_route, APIRoute)
-    ]
-    paths = get_openapi(title="", version="", routes=contexts)["paths"]
-    routes = {}
-    for context in contexts:
-        token_types = getattr(context.original_route, "allowed_token_types", {"execution"})
-        for method in context.methods or ():
-            operation = paths[context.path_format][method.lower()]
-            requirements = operation.get("security", [])
-            self_scopes = {
-                scope
-                for requirement in requirements
-                for scopes in requirement.values()
-                for scope in scopes
-                if scope.endswith(":self")
-            }
-            if requirements and "execution" in token_types and self_scopes <= {"ti:self"}:
-                query = {param["name"] for param in operation.get("parameters", []) if param["in"] == "query"}
-                body = None if context.body_field is None else context.body_field.field_info.annotation
-                routes[f"{method} {context.path}"] = (query, get_body_shape(body))
-    return routes
-
-
-def test_every_declared_route_matches_the_real_server():
-    task_routes = get_task_routes()
-
-    assert ROUTES.keys().isdisjoint(REFUSED_ROUTES)
-    assert (ROUTES.keys() | REFUSED_ROUTES.keys()) - task_routes.keys() == set()
-    assert all(spec.refused_query.keys().isdisjoint(spec.query) for spec in ROUTES.values())
-    assert {
-        route: ({*spec.query, *spec.refused_query} - task_routes[route][0], get_body_shape(spec.body))
-        for route, spec in ROUTES.items()
-    } == {route: (set(), task_routes[route][1]) for route in ROUTES}
-
-
-def test_every_undeclared_route_is_refused():
-    api = build_api()
-    swallowed = {}
-    for route in get_task_routes().keys() - ROUTES.keys() - REFUSED_ROUTES.keys():
-        method, template = route.split(" ", 1)
-        request = httpx2.Request(method, f"http://in-memory.invalid.{re.sub(r'{[^}]+}', 'x', template)}")
-        if (matched := api._match_route(request)[0]) in ROUTES:
-            swallowed[route] = matched
-
-    assert swallowed == {}, (
-        "The in-memory Execution API of run_task answers each of these real routes as the declared route "
-        "it maps to. Declare each in REFUSED_ROUTES of airflow.sdk.testing._execution_api, or in ROUTES "
-        "ahead of the route that swallows it."
-    )
-
-
-def build_api() -> InMemoryExecutionAPI:
-    dag_run = DagRun(
-        dag_id="contract_refused",
-        run_id="manual__refused",
-        logical_date=LOGICAL_DATE,
-        data_interval_start=LOGICAL_DATE,
-        data_interval_end=LOGICAL_DATE,
-        run_after=LOGICAL_DATE,
-        start_date=LOGICAL_DATE,
-        end_date=None,
-        run_type=DagRunType.MANUAL,
-        state=DagRunState.RUNNING,
-        conf=None,
-        consumed_asset_events=[],
-        partition_key=None,
-    )
-    return InMemoryExecutionAPI(dag_run, max_tries=0, should_retry=False, task_instances={})

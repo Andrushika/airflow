@@ -17,7 +17,9 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
+import functools
 import json
 import os
 import re
@@ -29,7 +31,6 @@ from typing import ClassVar
 from unittest import mock
 
 import attrs
-import httpx2
 import pydantic
 import pytest
 import time_machine
@@ -54,19 +55,25 @@ from airflow.sdk import (
     task,
     task_group,
 )
+from airflow.sdk._shared.listeners import hookimpl
+from airflow.sdk._shared.observability.metrics import stats
+from airflow.sdk._shared.observability.metrics.base_stats_logger import NoStatsLogger
 from airflow.sdk._shared.secrets_masker import _secrets_masker, redact
-from airflow.sdk.api.client import VariableOperations, XComOperations
-from airflow.sdk.api.datamodels._generated import DagRun, DagRunState, DagRunType
+from airflow.sdk.api._in_memory import REFUSED_ROUTES
+from airflow.sdk.api.client import VariableOperations
 from airflow.sdk.bases.xcom import BaseXCom
 from airflow.sdk.definitions.timetables.assets import AssetAndTimeSchedule, PartitionedAtRuntime
 from airflow.sdk.definitions.timetables.interval import CronDataIntervalTimetable
 from airflow.sdk.definitions.timetables.trigger import CronPartitionTimetable, CronTriggerTimetable
 from airflow.sdk.exceptions import (
     AirflowRuntimeError,
+    AirflowSkipException,
     ErrorType,
     ParamValidationError,
 )
+from airflow.sdk.execution_time import task_runner
 from airflow.sdk.execution_time.cache import SecretCache
+from airflow.sdk.execution_time.comms import ErrorResponse, OKResponse, TriggerDagRun
 from airflow.sdk.log import mask_secret
 from airflow.sdk.serde import (
     _get_patterns,
@@ -83,7 +90,7 @@ from airflow.sdk.testing import (
     TriggeredDagRunRecord,
     run_task,
 )
-from airflow.sdk.testing._execution_api import REFUSED_ROUTES, ROUTES, InMemoryExecutionAPI
+from airflow.sdk.testing._execution_api import REFUSED_ACTIONS
 
 from tests_common.test_utils.config import conf_vars
 
@@ -393,16 +400,6 @@ def test_trigger_of_the_run_the_task_is_in_finds_it_exists(skip_when_already_exi
     assert (result.state, result.triggered_dag_runs) == (state, [])
 
 
-def test_second_trigger_of_a_run_finds_it_exists():
-    client = build_api().build_client()
-
-    first = client.dag_runs.trigger("load", "r", conf={"n": 1})
-    second = client.dag_runs.trigger("load", "r", conf={"n": 2})
-    other = client.dag_runs.trigger("load", "r2")
-
-    assert [first.ok, second.error, other.ok] == [True, ErrorType.DAGRUN_ALREADY_EXISTS, True]
-
-
 @pytest.mark.parametrize(
     ("build", "message"),
     [
@@ -410,7 +407,7 @@ def test_second_trigger_of_a_run_finds_it_exists():
             lambda: TriggerDagRunOperator(
                 task_id="trigger", trigger_dag_id="other", wait_for_completion=True, poke_interval=0
             ),
-            "run_task does not support a task that reads the state of a Dag run "
+            "run_task does not support a task that asks for data of another Dag run "
             "(Execution API request: GET /dag-runs/{dag_id}/{run_id}/state)",
             id="trigger-dag-run-and-wait",
         ),
@@ -443,61 +440,6 @@ def test_unsupported_request_says_what_the_task_did(build, message):
     assert str(refused.value) == message
 
 
-@pytest.mark.parametrize("route", sorted(REFUSED_ROUTES))
-def test_refused_route_says_what_the_task_did(route):
-    method, template = route.split(" ", 1)
-    api = build_api()
-
-    response = api(httpx2.Request(method, f"http://in-memory.invalid.{re.sub(r'{[^}]+}', 'x', template)}"))
-
-    assert response.status_code == 501
-    assert api.unhandled == [
-        f"run_task does not support a task that {REFUSED_ROUTES[route]} (Execution API request: {route})"
-    ]
-
-
-def test_each_declared_route_takes_its_own_requests():
-    api = build_api()
-    taken = {}
-    for route in [*ROUTES, *REFUSED_ROUTES]:
-        method, template = route.split(" ", 1)
-        request = httpx2.Request(method, f"http://in-memory.invalid.{re.sub(r'{[^}]+}', 'x', template)}")
-        if (matched := api._match_route(request)[0]) != route:
-            taken[route] = matched
-
-    assert taken == {}
-
-
-XCOM_HISTORY_ROUTE = "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}/history"
-
-
-@mock.patch.dict(REFUSED_ROUTES, {XCOM_HISTORY_ROUTE: "reads the history of an XCom"})
-@mock.patch.object(
-    XComOperations,
-    "get",
-    autospec=True,
-    side_effect=lambda operations, dag_id, run_id, task_id, key, *args, **kwargs: operations.client.get(
-        f"xcoms/{dag_id}/{run_id}/{task_id}/{key}/history"
-    ),
-)
-def test_refused_route_under_an_answered_route_is_refused(get):
-    with DAG("nested", schedule=None):
-
-        @task
-        def read(ti):
-            return BaseXCom.get_one(key="report", dag_id=ti.dag_id, run_id=ti.run_id, task_id=ti.task_id)
-
-        op = read()
-
-    with pytest.raises(NotImplementedError) as refused:
-        run_task(op)
-
-    assert str(refused.value) == (
-        "run_task does not support a task that reads the history of an XCom "
-        f"(Execution API request: {XCOM_HISTORY_ROUTE})"
-    )
-
-
 @mock.patch.object(
     VariableOperations,
     "get",
@@ -517,65 +459,7 @@ def test_request_to_a_route_run_task_does_not_declare_is_refused(get):
         run_task(op, variables={"a": "1"})
 
     assert str(refused.value) == (
-        "run_task does not support the Execution API request GET /variable-history/a, "
-        "a route it does not declare"
-    )
-
-
-@pytest.mark.parametrize(
-    ("route", "name"), [(route, name) for route, spec in ROUTES.items() for name in spec.refused_query]
-)
-def test_refused_query_parameter_says_what_the_task_did(route, name):
-    method, template = route.split(" ", 1)
-    api = build_api()
-
-    response = api(
-        httpx2.Request(
-            method, f"http://in-memory.invalid.{re.sub(r'{[^}]+}', 'x', template)}", params={name: "1"}
-        )
-    )
-
-    assert response.status_code == 501
-    assert api.unhandled == [
-        f"run_task does not support a task that {ROUTES[route].refused_query[name]} "
-        f"(Execution API request: {route})"
-    ]
-
-
-def test_undeclared_query_parameter_is_refused():
-    api = build_api()
-
-    response = api(httpx2.Request("GET", "http://in-memory.invalid./variables/a?version=2"))
-
-    assert response.status_code == 501
-    assert api.unhandled == [
-        "run_task does not support the Execution API request GET /variables/{variable_key:path} "
-        "with the query parameter version"
-    ]
-
-
-@pytest.mark.parametrize(
-    ("method", "path", "body", "route"),
-    [
-        pytest.param(
-            "PATCH",
-            "/task-instances/x/state",
-            {"state": "success", "end_date": "2026-03-05T00:00:00Z", "reason": "done"},
-            "PATCH /task-instances/{task_instance_id}/state",
-            id="unknown-field",
-        ),
-        pytest.param("GET", "/variables/a", {"key": "a"}, "GET /variables/{variable_key:path}", id="no-body"),
-    ],
-)
-def test_body_its_type_rejects_is_refused(method, path, body, route):
-    api = build_api()
-
-    response = api(httpx2.Request(method, f"http://in-memory.invalid.{path}", json=body))
-
-    assert response.status_code == 501
-    assert len(api.unhandled) == 1
-    assert api.unhandled[0].startswith(
-        f"run_task does not support the Execution API request {route} with a body that its type rejects: "
+        "run_task does not support the Execution API request GET /variable-history/a (reason: route)"
     )
 
 
@@ -982,8 +866,8 @@ def test_result_of_a_class_that_is_not_allowed_says_the_task_ran():
         run_task(op)
 
     assert str(raised.value) == (
-        "Task 'metric' ended in state 'success'. run_task cannot read an XCom the task stored, and a "
-        "downstream task cannot either, unless [core] allowed_deserialization_classes names its class: "
+        "Task 'metric' ended in state 'success'. run_task cannot read a value the task stored, and a real "
+        "run cannot load it either, unless [core] allowed_deserialization_classes names its class: "
         f"{raised.value.__cause__}"
     )
     assert type(raised.value.__cause__) is ImportError
@@ -1242,14 +1126,14 @@ XCOM_ROUTE = "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}"
         pytest.param(
             lambda ti: ti.xcom_pull(task_ids="extract", include_prior_dates=True),
             {"extract": 10},
-            f"{XCOM_ROUTE}/slice",
+            f"{XCOM_ROUTE}/slice with include_prior_dates",
             id="every-prior-date",
         ),
         pytest.param(
             lambda ti: ti.xcom_pull(task_ids="extract", map_indexes=-1, include_prior_dates=True),
-            {},
-            XCOM_ROUTE,
-            id="prior-date-not-in-this-run",
+            {"extract": 10},
+            f"{XCOM_ROUTE} with include_prior_dates",
+            id="prior-date-and-this-run",
         ),
     ],
 )
@@ -1270,24 +1154,8 @@ def test_xcom_of_another_run_is_refused(pull, upstream, route):
         run_task(op, upstream=upstream)
 
     assert str(refused.value) == (
-        f"run_task does not support a task that reads an XCom of another Dag run (Execution API request: {route})"
+        f"run_task does not support a task that asks for data of another Dag run (Execution API request: {route})"
     )
-
-
-def test_xcom_of_this_run_is_read_with_prior_dates():
-    with DAG("this_dag", schedule=None):
-
-        @task
-        def extract():
-            return 1
-
-        @task
-        def read(ti):
-            return ti.xcom_pull(task_ids="extract", map_indexes=-1, include_prior_dates=True)
-
-        extract() >> (op := read())
-
-    assert run_task(op, upstream={"extract": 10}).return_value == 10
 
 
 def test_recorded_event_has_its_partition_key():
@@ -1482,7 +1350,18 @@ def build_stub():
             id="mapped-upstream-of-another-length",
         ),
         pytest.param(
-            build_plain, {"variables": {"cfg": {"a": 1}}}, TypeError, "Variables hold text", id="variable"
+            build_plain,
+            {"variables": {"limit": 5}},
+            TypeError,
+            "Variable 'limit' takes text, or a dict or list to store as JSON, got int",
+            id="variable-of-another-type",
+        ),
+        pytest.param(
+            build_plain,
+            {"variables": {"cfg": {"day": LOGICAL_DATE}}},
+            TypeError,
+            "Variable 'cfg' cannot be stored as JSON: Object of type datetime is not JSON serializable",
+            id="variable-that-json-cannot-hold",
         ),
         pytest.param(
             build_plain,
@@ -1833,96 +1712,6 @@ def test_mapped_upstream_with_multiple_outputs_stores_each_key():
     assert result.return_value == [3, 4]
 
 
-def build_api(**kwargs) -> InMemoryExecutionAPI:
-    dag_run = DagRun(
-        dag_id="d",
-        run_id="r",
-        logical_date=LOGICAL_DATE,
-        data_interval_start=LOGICAL_DATE,
-        data_interval_end=LOGICAL_DATE,
-        run_after=LOGICAL_DATE,
-        start_date=LOGICAL_DATE,
-        end_date=None,
-        run_type=DagRunType.MANUAL,
-        state=DagRunState.RUNNING,
-        conf={},
-        consumed_asset_events=[],
-        partition_key=None,
-    )
-    api = InMemoryExecutionAPI(dag_run, max_tries=0, should_retry=False, **{"task_instances": {}, **kwargs})
-    api.variables.update({"a": "1", "b": "2", "c": "3"})
-    return api
-
-
-@pytest.mark.parametrize(
-    ("path", "status", "body"),
-    [
-        pytest.param(
-            "/xcoms/d/r/t/report/item/latest", 422, {"detail": "offset is not an integer"}, id="item"
-        ),
-        pytest.param("/xcoms/d/r/t/k/item/0", 404, {"detail": {"reason": "not_found"}}, id="no-item"),
-        pytest.param(
-            "/xcoms/d/r/t/k?previous_iteration=true",
-            501,
-            {
-                "detail": {
-                    "reason": "not implemented in memory",
-                    "message": "run_task does not support a task that reads the result of the previous "
-                    "iteration of a task loop "
-                    "(Execution API request: GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path})",
-                }
-            },
-            id="previous-iteration",
-        ),
-        pytest.param(
-            "/variables/keys?limit=1&offset=1", 200, {"keys": ["b"], "total_entries": 3}, id="key-page"
-        ),
-    ],
-)
-def test_in_memory_answer(path, status, body):
-    response = build_api()(httpx2.Request("GET", f"http://in-memory.invalid.{path}"))
-
-    assert (response.status_code, response.json()) == (status, body)
-
-
-@pytest.mark.parametrize(
-    ("path", "status", "body"),
-    [
-        pytest.param(
-            "/xcoms/d/r/t/rows?mapped_length=2",
-            400,
-            {
-                "detail": {
-                    "reason": "invalid_mapped_length_key",
-                    "message": "mapped_length is only valid for the 'return_value' key.",
-                }
-            },
-            id="mapped-length-of-another-key",
-        ),
-        pytest.param(
-            "/xcoms/d/r/t/return_value?mapped_length=3",
-            201,
-            {"message": "ok"},
-            id="mapped-length-at-the-limit",
-        ),
-    ],
-)
-@conf_vars({("core", "max_map_length"): "3"})
-def test_in_memory_answer_to_xcom_write(path, status, body):
-    api = build_api(task_instances={"t": [-1]})
-
-    response = api(httpx2.Request("POST", f"http://in-memory.invalid.{path}", json=[1, 2, 3]))
-
-    assert (response.status_code, response.json()) == (status, body)
-
-
-def test_task_outside_a_dag_is_rejected():
-    op = BashOperator(task_id="alone", bash_command="echo hi")
-
-    with pytest.raises(ValueError, match="not in a Dag"):
-        run_task(op)
-
-
 def build_mapped_group_dag(expand):
     with DAG("mapped_group", schedule=None) as dag:
 
@@ -2039,70 +1828,10 @@ def test_count_of_a_group_run_task_cannot_work_out_is_refused():
         )
 
     assert str(refused.value) == (
-        "run_task does not support a task that counts the instances of its own mapped task, and run_task "
-        "cannot work out their number from the values the test gives "
+        "run_task does not support a task that needs the number of instances of a mapped task, which "
+        "run_task cannot work out from the values the test gives "
         "(Execution API request: GET /task-instances/count)"
     )
-
-
-OTHER_COUNT = {
-    "detail": {
-        "reason": "not implemented in memory",
-        "message": "run_task does not support a task that counts task instances other than those of its "
-        "own mapped task in this Dag run (Execution API request: GET /task-instances/count)",
-    }
-}
-
-
-@pytest.mark.parametrize(
-    ("query", "status", "body"),
-    [
-        pytest.param("dag_id=d&task_ids=g.t&run_ids=r", 200, 3, id="own-task"),
-        pytest.param("dag_id=d&task_ids=g.u&run_ids=r", 501, OTHER_COUNT, id="other-task"),
-        pytest.param("dag_id=d&task_ids=g.t&task_ids=g.u&run_ids=r", 501, OTHER_COUNT, id="two-tasks"),
-        pytest.param("dag_id=d&task_ids=g.t&run_ids=r2", 501, OTHER_COUNT, id="other-run"),
-        pytest.param("dag_id=e&task_ids=g.t&run_ids=r", 501, OTHER_COUNT, id="other-dag"),
-        pytest.param("dag_id=d&task_ids=g.t&run_ids=r&states=success", 501, OTHER_COUNT, id="by-state"),
-        pytest.param("dag_id=d&task_ids=g.t&run_ids=r&map_index=0", 501, OTHER_COUNT, id="by-map-index"),
-        pytest.param("dag_id=d&task_group_id=g&run_ids=r", 501, OTHER_COUNT, id="by-group"),
-    ],
-)
-def test_count_answers_only_the_own_mapped_task_in_this_run(query, status, body):
-    api = build_api(task_instances={"g.t": range(3), "g.u": range(3)}, task_coordinates=("g.t", 1))
-
-    response = api(httpx2.Request("GET", f"http://in-memory.invalid./task-instances/count?{query}"))
-
-    assert (response.status_code, response.json()) == (status, body)
-
-
-def test_count_of_an_unmapped_task_is_refused():
-    api = build_api(task_instances={"t": [-1]}, task_coordinates=("t", -1))
-
-    response = api(
-        httpx2.Request("GET", "http://in-memory.invalid./task-instances/count?dag_id=d&task_ids=t&run_ids=r")
-    )
-
-    assert (response.status_code, response.json()) == (501, OTHER_COUNT)
-
-
-@pytest.mark.parametrize(
-    ("task_id", "map_index", "status"),
-    [
-        pytest.param("t", 1, 201, id="instance"),
-        pytest.param("t", 2, 404, id="past-the-instances"),
-        pytest.param("u", 5, 201, id="instances-run-task-cannot-work-out"),
-    ],
-)
-def test_xcom_is_written_only_to_a_task_instance_of_the_run(task_id, map_index, status):
-    api = build_api(task_instances={"t": range(2), "u": None}, task_coordinates=("t", 1))
-
-    response = api(
-        httpx2.Request(
-            "POST", f"http://in-memory.invalid./xcoms/d/r/{task_id}/k?map_index={map_index}", json=1
-        )
-    )
-
-    assert response.status_code == status
 
 
 def test_dates_in_another_zone_reach_the_task_in_utc():
@@ -2126,39 +1855,6 @@ def test_dates_in_another_zone_reach_the_task_in_utc():
         "2026-01-01T17:00:00+00:00",
         "2026-01-01T17:00:00+00:00",
         "2025-12-31T17:00:00+00:00",
-    ]
-
-
-@pytest.mark.parametrize(
-    ("method", "path", "route"),
-    [
-        pytest.param(
-            "HEAD", "/xcoms/d/r/t/k", "HEAD /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}", id="count"
-        ),
-        pytest.param(
-            "GET",
-            "/xcoms/d/r/t/k/slice",
-            "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}/slice",
-            id="slice",
-        ),
-        pytest.param(
-            "GET",
-            "/xcoms/d/r/t/k/item/0",
-            "GET /xcoms/{dag_id}/{run_id}/{task_id}/{key:path}/item/{offset}",
-            id="item",
-        ),
-    ],
-)
-def test_read_of_an_earlier_iteration_is_refused(method, path, route):
-    api = build_api()
-    api.xcoms["d", "r", "t", "k", 0] = 1
-
-    response = api(httpx2.Request(method, f"http://in-memory.invalid.{path}?previous_iteration=true"))
-
-    assert response.status_code == 501
-    assert api.unhandled == [
-        "run_task does not support a task that reads the result of the previous iteration of a task loop "
-        f"(Execution API request: {route})"
     ]
 
 
@@ -2276,7 +1972,7 @@ def test_notifier_is_rendered_again_in_each_call():
         op = noop()
 
     for dag_run in TWO_DAYS:
-        run_task(op, dag_run=dag_run)
+        run_task(op, dag_run=dag_run, run_callbacks=True)
 
     assert announce.sent == ["2026-03-05", "2026-03-06"]
 
@@ -2600,3 +2296,489 @@ def test_partition_key_reaches_the_task_as_given(schedule):
     result = run_task(op, dag_run=DagRunInputs(logical_date=None, partition_key="2026-03-05T00:00:00"))
 
     assert result.return_value == ["2026-03-05T00:00:00", "2026-03-05T00:00:00"]
+
+
+def test_every_refused_route_says_what_the_task_did():
+    assert set(REFUSED_ACTIONS) | {"POST /dag-runs/{dag_id}/{run_id}"} == set(REFUSED_ROUTES)
+
+
+def test_second_trigger_of_a_run_finds_it_exists():
+    answers = []
+
+    @task
+    def trigger_twice():
+        for _ in range(2):
+            answers.append(task_runner.SUPERVISOR_COMMS.send(TriggerDagRun(dag_id="load", run_id="monday")))
+
+    result = run_task(trigger_twice())
+
+    assert [type(answer) for answer in answers] == [OKResponse, ErrorResponse]
+    assert answers[1].error == ErrorType.DAGRUN_ALREADY_EXISTS
+    assert [(run.dag_id, run.run_id) for run in result.triggered_dag_runs] == [("load", "monday")]
+
+
+def test_count_of_a_run_the_task_does_not_trigger_is_refused():
+    with DAG("count", schedule=None):
+
+        @task
+        def count(ti):
+            return ti.get_dr_count(dag_id="load", run_ids=["monday"])
+
+        op = count()
+
+    with pytest.raises(NotImplementedError, match="that counts runs of a Dag"):
+        run_task(op)
+
+
+def test_failure_between_the_count_and_the_trigger_is_the_cause_of_the_refusal():
+    with DAG("trigger", schedule=None):
+        op = TriggerDagRunOperator(task_id="trigger", trigger_dag_id="load", trigger_run_id="bad/id")
+
+    with pytest.raises(NotImplementedError, match="that counts runs of a Dag") as refused:
+        run_task(op)
+
+    assert "bad/id" in str(refused.value.__cause__)
+
+
+@pytest.mark.parametrize("value", [{"a": [1, None]}, ["x", 2]], ids=["dict", "list"])
+def test_variable_given_as_a_dict_or_list_is_stored_as_json(value):
+    @task
+    def read():
+        return Variable.get("cfg", deserialize_json=True)
+
+    result = run_task(read(), variables={"cfg": value})
+
+    assert result.return_value == value
+    assert result.variables == {"cfg": json.dumps(value)}
+
+
+def build_operator_outside_a_dag():
+    return BashOperator(task_id="alone", bash_command="echo {{ dag.dag_id }}"), {}
+
+
+def build_mapped_operator_outside_a_dag():
+    op = BashOperator.partial(task_id="alone").expand(bash_command=["echo a", "echo {{ dag.dag_id }}"])
+    return op, {"map_index": 1}
+
+
+def build_decorated_task_outside_a_dag():
+    @task
+    def alone(dag):
+        return dag.dag_id
+
+    return alone(), {}
+
+
+@pytest.mark.parametrize(
+    "build",
+    [build_operator_outside_a_dag, build_mapped_operator_outside_a_dag, build_decorated_task_outside_a_dag],
+)
+def test_task_outside_a_dag_runs_in_an_empty_dag_for_each_call(build):
+    op, kwargs = build()
+
+    results = [run_task(op, **kwargs) for _ in range(2)]
+
+    assert [result.return_value for result in results] == ["run_task"] * 2
+    assert getattr(op, "operator", op).get_dag() is None
+
+
+def test_template_file_of_a_task_outside_a_dag_is_found_next_to_the_test(request):
+    script = request.path.with_name("alone.sh")
+    script.write_text("echo from {{ ds }}")
+    request.addfinalizer(script.unlink)
+    op = BashOperator(task_id="alone", bash_command="alone.sh")
+
+    result = run_task(op, dag_run=DagRunInputs(logical_date=LOGICAL_DATE))
+
+    assert result.return_value == "from 2026-03-05"
+
+
+@pytest.mark.parametrize("error", [None, ValueError("boom")], ids=["success", "failure"])
+def test_environment_and_directory_are_put_back(error, tmp_path, monkeypatch):
+    monkeypatch.setenv("CHANGED", "before")
+    monkeypatch.setenv("REMOVED", "before")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "work").mkdir()
+    before = dict(os.environ)
+
+    @task
+    def change():
+        os.environ.update(CHANGED="after", ADDED="after")
+        del os.environ["REMOVED"]
+        os.chdir("work")
+        if error:
+            raise error
+
+    result = run_task(change())
+
+    assert result.exception is error
+    assert dict(os.environ) == before
+    assert os.getcwd() == os.path.realpath(tmp_path)
+
+
+CALLBACKS = [f"on_{kind}_callback" for kind in ("execute", "success", "failure", "retry", "skipped")]
+
+
+def send_email(to, subject, html_content, **kwargs):
+    """Patched with a mock, which the ``[email] email_backend`` option names."""
+
+
+@pytest.mark.parametrize(
+    ("error", "retries", "called", "emails"),
+    [
+        pytest.param(None, 0, ["on_execute_callback", "on_success_callback"], 0, id="success"),
+        pytest.param(ValueError("boom"), 0, ["on_execute_callback", "on_failure_callback"], 1, id="failure"),
+        pytest.param(ValueError("boom"), 1, ["on_execute_callback", "on_retry_callback"], 1, id="retry"),
+        pytest.param(
+            AirflowSkipException("no"), 0, ["on_execute_callback", "on_skipped_callback"], 0, id="skip"
+        ),
+    ],
+)
+@pytest.mark.parametrize("run_callbacks", [False, True])
+@conf_vars({("email", "email_backend"): f"{__name__}.send_email"})
+def test_callbacks_and_emails_are_sent_only_when_the_test_asks(run_callbacks, error, retries, called, emails):
+    calls = []
+    kwargs = {name: functools.partial(lambda name, context: calls.append(name), name) for name in CALLBACKS}
+
+    @task(retries=retries, email="team@example.com", **kwargs)
+    def work():
+        if error:
+            raise error
+
+    with mock.patch(f"{__name__}.send_email", autospec=True) as sent:
+        run_task(work(), run_callbacks=run_callbacks)
+
+    assert (calls, sent.call_count) == ((called, emails) if run_callbacks else ([], 0))
+
+
+def test_result_can_be_copied():
+    result = run_task(noop_task())
+
+    assert copy.deepcopy(result) == result
+
+
+def test_task_gets_the_same_context_without_callbacks():
+    @task
+    def get_names(**context):
+        return sorted(context)
+
+    op = get_names()
+
+    assert run_task(op).return_value == run_task(op, run_callbacks=True).return_value
+
+
+class RecordingListener:
+    def __init__(self):
+        self.calls = []
+
+    @hookimpl
+    def on_task_instance_running(self, previous_state, task_instance):
+        self.calls.append("running")
+
+    @hookimpl
+    def on_task_instance_success(self, previous_state, task_instance):
+        self.calls.append("success")
+
+    @hookimpl
+    def before_stopping(self, component):
+        self.calls.append("stopping")
+
+
+@pytest.mark.parametrize(
+    ("run_callbacks", "calls"), [(False, []), (True, ["running", "success", "stopping"])]
+)
+def test_listeners_are_called_only_when_the_test_asks(run_callbacks, calls, listener_manager):
+    listener = RecordingListener()
+    listener_manager(listener)
+
+    run_task(noop_task(), run_callbacks=run_callbacks)
+
+    assert listener.calls == calls
+
+
+@task
+def noop_task():
+    return None
+
+
+@pytest.mark.parametrize("run_callbacks", [False, True])
+def test_airflow_sends_no_metrics(run_callbacks, monkeypatch):
+    backend = mock.create_autospec(NoStatsLogger, instance=True)
+    monkeypatch.setattr(stats, "_backend", backend)
+
+    run_task(noop_task(), run_callbacks=run_callbacks)
+
+    assert backend.mock_calls == []
+    assert stats._backend is backend
+
+
+@pytest.mark.parametrize("run_callbacks", [False, True])
+def test_sentry_is_left_out(run_callbacks, monkeypatch):
+    pytest.importorskip("sentry_sdk")
+    from airflow.sdk.execution_time.sentry.configured import ConfiguredSentry
+
+    sentry = ConfiguredSentry()
+    run_with_sentry = sentry.enrich_errors(task_runner.run)
+    monkeypatch.setattr(task_runner, "Sentry", sentry)
+    monkeypatch.setattr(task_runner, "run", run_with_sentry)
+
+    with mock.patch("sentry_sdk.init", autospec=True) as init:
+        result = run_task(noop_task(), run_callbacks=run_callbacks)
+
+    assert result.state == TaskInstanceState.SUCCESS
+    init.assert_not_called()
+    assert task_runner.run is run_with_sentry
+
+
+def build_task_that_asks_for_more():
+    with DAG("ask", schedule=None):
+
+        @task
+        def extract():
+            return 1
+
+        @task
+        def ask(ti):
+            return [
+                ti.xcom_pull(task_ids="extract"),
+                ti.xcom_pull(task_ids="extract", key="rows"),
+                ti.xcom_pull(key="own"),
+                Variable.get("region", default="eu"),
+                Variable.get("table", default="t"),
+            ]
+
+        extract() >> (op := ask())
+    return op
+
+
+def test_missing_inputs_name_what_the_test_did_not_give():
+    with pytest.warns(UserWarning, match="pulled XComs that the test did not give") as warned:
+        result = run_task(build_task_that_asks_for_more(), variables={"table": "orders"})
+
+    assert result.missing_inputs == [
+        "upstream['extract']",
+        "upstream_xcoms['extract', 'rows']",
+        "variables['region']",
+    ]
+    assert [warning.filename for warning in warned] == [__file__]
+
+
+def test_warning_names_a_pulled_task_that_the_dag_does_not_have():
+    with DAG("typo", schedule=None):
+
+        @task
+        def read(ti):
+            return ti.xcom_pull(task_ids="extrct")
+
+        op = read()
+
+    with pytest.warns(UserWarning, match="Dag 'typo' has no task 'extrct'"):
+        run_task(op)
+
+
+def test_missing_connection_is_in_the_missing_inputs():
+    @task
+    def read():
+        return Connection.get("warehouse")
+
+    result = run_task(read())
+
+    assert (result.state, result.missing_inputs) == (TaskInstanceState.FAILED, ["connections['warehouse']"])
+
+
+def test_input_given_as_none_is_not_missing(recwarn):
+    result = run_task(
+        build_task_that_asks_for_more(),
+        upstream={"extract": None},
+        upstream_xcoms={("extract", "rows"): None},
+        variables={"region": "us", "table": "orders"},
+    )
+
+    assert result.missing_inputs == []
+    assert [str(warning.message) for warning in recwarn if warning.category is UserWarning] == []
+
+
+class SubmitThenFinish(BaseOperator):
+    def execute(self, context):
+        context["ti"].xcom_push(key="job_id", value="job-7")
+        context["task_state_store"].set("attempt", 1)
+        self.wait_for("first")
+
+    def wait_for(self, step):
+        self.defer(
+            trigger=TimeDeltaTrigger(timedelta(minutes=5)), method_name="finish", kwargs={"step": step}
+        )
+
+    def finish(self, context, step, event):
+        if event == "again":
+            self.wait_for("second")
+        attempt = context["task_state_store"].get("attempt")
+        context["task_state_store"].set("attempt", attempt + 1)
+        return {
+            "job_id": context["ti"].xcom_pull(task_ids=self.task_id, key="job_id"),
+            "attempt": attempt,
+            "step": step,
+            "event": event,
+        }
+
+
+def test_deferred_task_resumes_with_the_event():
+    op = SubmitThenFinish(task_id="submit")
+
+    first = run_task(op)
+    second = run_task(op, resume_from=first, event={"status": "done", "at": LOGICAL_DATE})
+
+    assert second.state == TaskInstanceState.SUCCESS, second.exception
+    assert second.return_value == {
+        "job_id": "job-7",
+        "attempt": 1,
+        "step": "first",
+        "event": {"status": "done", "at": LOGICAL_DATE},
+    }
+    assert second.xcoms == {"job_id": "job-7", "return_value": second.return_value}
+
+
+def test_resumed_task_can_defer_and_resume_again():
+    op = SubmitThenFinish(task_id="submit")
+
+    second = run_task(op, resume_from=run_task(op), event="again")
+    third = run_task(op, resume_from=second, event=None)
+
+    assert second.state == TaskInstanceState.DEFERRED
+    assert (third.return_value["job_id"], third.return_value["step"]) == ("job-7", "second")
+
+
+def test_one_deferral_can_resume_with_different_events():
+    op = SubmitThenFinish(task_id="submit")
+    first = run_task(op)
+
+    results = [run_task(op, resume_from=first, event=event).return_value for event in ("done", "failed")]
+
+    assert [(result["event"], result["attempt"]) for result in results] == [("done", 1), ("failed", 1)]
+
+
+class DescribeTheTry(BaseOperator):
+    def __init__(self, *, table, **kwargs):
+        super().__init__(**kwargs)
+        self.table = table
+
+    def execute(self, context):
+        context["ti"].xcom_push(key="before", value=self.describe(context))
+        self.defer(trigger=TimeDeltaTrigger(timedelta(minutes=5)), method_name="finish")
+
+    def finish(self, context, event):
+        return self.describe(context)
+
+    def describe(self, context):
+        ti = context["ti"]
+        return {
+            "id": str(ti.id),
+            "run_id": ti.run_id,
+            "try": [ti.try_number, ti.map_index, self.table],
+            "dates": [ti.start_date, context["logical_date"], context["dag_run"].start_date],
+            "upstream": ti.xcom_pull(task_ids="extract"),
+            "region": Variable.get("region"),
+            "host": Connection.get("warehouse").host,
+        }
+
+
+def test_resumed_task_continues_the_same_try(time_machine):
+    with DAG("describe", schedule=None):
+
+        @task
+        def extract():
+            return 1
+
+        extract() >> (op := DescribeTheTry.partial(task_id="describe").expand(table=["a", "b"]))
+    time_machine.move_to(LOGICAL_DATE, tick=False)
+    first = run_task(
+        op,
+        upstream={"extract": 3},
+        variables={"region": "eu"},
+        connections=[Connection(conn_id="warehouse", conn_type="postgres", host="db.internal")],
+        map_index=1,
+        try_number=2,
+    )
+    time_machine.shift(timedelta(days=1))
+
+    second = run_task(op, resume_from=first, event=None)
+
+    assert second.state == TaskInstanceState.SUCCESS, second.exception
+    assert second.return_value == first.xcoms["before"]
+    assert (second.map_index, second.try_number) == (1, 2)
+
+
+def test_resumed_task_keeps_the_dag_runs_it_triggered():
+    class TriggerThenWait(BaseOperator):
+        def execute(self, context):
+            task_runner.SUPERVISOR_COMMS.send(TriggerDagRun(dag_id="load", run_id="monday"))
+            self.defer(trigger=TimeDeltaTrigger(timedelta(minutes=5)), method_name="finish")
+
+        def finish(self, context, event):
+            return None
+
+    op = TriggerThenWait(task_id="trigger")
+
+    result = run_task(op, resume_from=run_task(op), event=None)
+
+    assert [(run.dag_id, run.run_id) for run in result.triggered_dag_runs] == [("load", "monday")]
+
+
+class DeferWithReport(BaseOperator):
+    deserialization_allowed_class_fields = ("output_type",)
+
+    def __init__(self, *, output_type, **kwargs):
+        super().__init__(**kwargs)
+        self.output_type = output_type
+
+    def execute(self, context):
+        self.defer(
+            trigger=TimeDeltaTrigger(timedelta(minutes=5)),
+            method_name="finish",
+            kwargs={"report": self.output_type(rows=3)},
+        )
+
+    def finish(self, context, report, event):
+        return report.rows
+
+
+@pytest.mark.usefixtures("airflow_classes_only")
+def test_class_an_operator_declares_is_loaded_from_its_deferral():
+    op = DeferWithReport(task_id="report", output_type=Report)
+
+    first = run_task(op)
+
+    assert first.deferral.next_kwargs == {"report": Report(rows=3)}
+    assert run_task(op, resume_from=first, event=None).return_value == 3
+
+
+@pytest.mark.parametrize(
+    ("get_kwargs", "message"),
+    [
+        pytest.param(
+            lambda first: {"resume_from": first}, "Give resume_from and event together", id="no-event"
+        ),
+        pytest.param(lambda first: {"event": "x"}, "Give resume_from and event together", id="no-result"),
+        pytest.param(
+            lambda first: {"resume_from": run_task(noop_task()), "event": "x"},
+            "resume_from is a run that did not defer: it ended in 'success'",
+            id="not-deferred",
+        ),
+        pytest.param(
+            lambda first: {"resume_from": run_task(SubmitThenFinish(task_id="other")), "event": "x"},
+            "resume_from is a run of task 'other' of Dag 'run_task', and this call runs task 'submit'",
+            id="other-task",
+        ),
+        pytest.param(
+            lambda first: {"resume_from": first, "event": "x", "try_number": 2, "variables": {}},
+            r"do not give \['try_number', 'variables'\] again",
+            id="inputs-given-again",
+        ),
+    ],
+)
+def test_resume_that_cannot_happen_is_rejected(get_kwargs, message):
+    op = SubmitThenFinish(task_id="submit")
+    kwargs = get_kwargs(run_task(op))
+
+    with pytest.raises(ValueError, match=message):
+        run_task(op, **kwargs)

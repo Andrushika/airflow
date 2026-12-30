@@ -28,9 +28,12 @@ import itertools
 import json
 import math
 import os
+import sys
 import threading
+import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set, Sized
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import attrs
@@ -39,7 +42,12 @@ from uuid6 import uuid7
 
 from airflow.sdk import timezone
 from airflow.sdk._shared.configuration.parser import CUSTOM_BACKEND_CONFIG_KEYS
+from airflow.sdk._shared.listeners.listener import ListenerManager
+from airflow.sdk._shared.listeners.spec import lifecycle, taskinstance
+from airflow.sdk._shared.observability.metrics import stats
+from airflow.sdk._shared.observability.metrics.base_stats_logger import NoStatsLogger
 from airflow.sdk._shared.secrets_masker import SecretsMasker, _secrets_masker
+from airflow.sdk.api._in_memory import get_reserved_xcom_key_error
 from airflow.sdk.api.datamodels._generated import (
     AssetEventDagRunReference,
     AssetReferenceAssetEventDagRun,
@@ -52,6 +60,7 @@ from airflow.sdk.api.datamodels._generated import (
     TaskInstanceState,
     TIDeferredStatePayload,
     TIRescheduleStatePayload,
+    TIRunContext,
     TISuccessStatePayload,
 )
 from airflow.sdk.bases.operator import BaseOperator
@@ -81,15 +90,11 @@ from airflow.sdk.definitions.timetables.trigger import (
 from airflow.sdk.definitions.xcom_arg import PlainXComArg, XComArg
 from airflow.sdk.execution_time.cache import SecretCache
 from airflow.sdk.execution_time.comms import XComResult
+from airflow.sdk.execution_time.sentry.noop import NoopSentry
 from airflow.sdk.execution_time.supervisor import allow_declared_deserialization_classes, run_task_in_process
 from airflow.sdk.execution_time.xcom import XCom
-from airflow.sdk.serde import deserialize
-from airflow.sdk.testing._execution_api import (
-    InMemoryExecutionAPI,
-    XComWriteRejected,
-    check_xcom_key_writable,
-    plan_outlet_events,
-)
+from airflow.sdk.serde import deserialize, serialize
+from airflow.sdk.testing._execution_api import RunTaskExecutionAPI
 
 if TYPE_CHECKING:
     from airflow.sdk import DAG, Asset, Connection
@@ -198,7 +203,7 @@ class TaskTestResult:
     :param try_number: The try that ran.
     :param return_value: The return value the task stored as an XCom, if any.
     :param xcoms: Every XCom the task instance stored, by key.
-    :param exception: The exception the task raised, if any.
+    :param exception: The exception that made the task fail, if any.
     :param rendered_fields: The template fields of the task after rendering, by field name.
     :param rendered_map_index: The rendered ``map_index_template`` of the task instance, if it has one.
     :param skipped_downstream: The task ids of the downstream tasks the task asked Airflow to skip, in
@@ -214,6 +219,9 @@ class TaskTestResult:
         request as if none of them holds.
     :param deferral: The deferral the task asked for, if it deferred.
     :param reschedule_date: When a sensor in reschedule mode asked to run again, if it did.
+    :param missing_inputs: Each Variable, Connection and XCom of another task that the task asked for in this
+        call and did not find, as the input of ``run_task`` that gives it, such as ``"variables['region']"``.
+        A read with a default counts.
     """
 
     state: TaskInstanceState
@@ -231,6 +239,8 @@ class TaskTestResult:
     triggered_dag_runs: list[TriggeredDagRunRecord] = attrs.field(factory=list)
     deferral: DeferralRecord | None = None
     reschedule_date: datetime | None = None
+    missing_inputs: list[str] = attrs.field(factory=list)
+    _attempt: _Attempt | None = attrs.field(default=None, repr=False, eq=False, alias="_attempt")
 
 
 @attrs.define(frozen=True, kw_only=True)
@@ -296,12 +306,15 @@ def run_task(
     *,
     upstream: Mapping[str, Any] | None = None,
     upstream_xcoms: Mapping[tuple[str, str], Any] | None = None,
-    variables: Mapping[str, str] | None = None,
+    variables: Mapping[str, str | dict | list] | None = None,
     connections: Iterable[Connection] = (),
     dag_run: DagRunInputs | None = None,
     previous_success: Mapping[str, datetime] | None = None,
     map_index: int = -1,
     try_number: int = 1,
+    resume_from: TaskTestResult | None = None,
+    event: Any = NOTSET,
+    run_callbacks: bool = False,
 ) -> TaskTestResult:
     """
     Run one try of one task instance through the real Task SDK runner, answering its requests in memory.
@@ -318,12 +331,18 @@ def run_task(
     ``run_task`` logs a warning that names the environment variable. The result is the same as
     without it.
 
+    ``run_task`` notifies nobody of the run. It leaves out the callbacks of the task, its failure and retry
+    emails and the listeners unless ``run_callbacks`` is set, and it always leaves out the metrics of Airflow
+    and Sentry. What the code of the task does itself, such as a request to another system, is real.
+
+    After the call, ``os.environ`` and the working directory are as before it.
+
     Call it from the main thread: the task runner installs a signal handler.
 
     .. note:: |experimental|
 
-    :param task: The operator, mapped operator, or the result of calling a ``@task`` function. It
-        must be in a Dag.
+    :param task: The operator, mapped operator, or the result of calling a ``@task`` function. A task that
+        is in no Dag runs in an empty Dag, ``run_task``, whose file is the file of the caller.
     :param upstream: The return value the task receives from each upstream task, by task id. The upstream
         task does not run, and its settings are not checked. For a mapped upstream task, or one in
         a mapped task group, give a list with one return value per map index. For a task with
@@ -333,7 +352,7 @@ def run_task(
     :param upstream_xcoms: Other XComs of upstream tasks, as ``{(task_id, key): value}``. The task
         must not be mapped, and the key must not be ``return_value``: that is the value in
         ``upstream``.
-    :param variables: Variable values, by key.
+    :param variables: Variable values, by key. A dict or list is stored as JSON.
     :param connections: Connections the task can look up by ``conn_id``.
     :param dag_run: The Dag run the task runs in. If not given, it is ``DagRunInputs()``.
     :param previous_success: The latest earlier run of the Dag that succeeded, as its
@@ -342,42 +361,97 @@ def run_task(
     :param map_index: The map index of the task instance to run, for a mapped task or a task in a
         mapped task group. When ``run_task`` knows the number of instances, it must be below that number.
     :param try_number: The attempt to run, which decides between ``up_for_retry`` and ``failed``.
+    :param resume_from: The result of the call in which this task deferred. The task then continues the same
+        try with the method that its deferral names. It has the inputs of that call and what it stored
+        before, so give only ``event`` and ``run_callbacks`` with it.
+    :param event: The payload of the event that the trigger fires, which ``resume_from`` needs.
+    :param run_callbacks: Whether to run the ``on_*_callback`` functions of the task, to send its failure and
+        retry emails and to call the listeners.
     """
-    return _run_task(
-        task,
-        _run_in_this_process,
-        upstream=upstream,
-        upstream_xcoms=upstream_xcoms,
-        variables=variables,
-        connections=connections,
-        dag_run=dag_run,
-        previous_success=previous_success,
-        map_index=map_index,
-        try_number=try_number,
+    operator = _get_operator(task)
+    with _put_in_a_dag(operator, sys._getframe(1).f_code.co_filename):
+        return _run_task(
+            operator,
+            _run_in_this_process,
+            upstream=upstream,
+            upstream_xcoms=upstream_xcoms,
+            variables=variables,
+            connections=connections,
+            dag_run=dag_run,
+            previous_success=previous_success,
+            map_index=map_index,
+            try_number=try_number,
+            resume_from=resume_from,
+            event=event,
+            run_callbacks=run_callbacks,
+        )
+
+
+def _get_operator(task: BaseOperator | MappedOperator | XComArg) -> BaseOperator | MappedOperator:
+    if isinstance(task, PlainXComArg):
+        return task.operator
+    if isinstance(task, (BaseOperator, MappedOperator)):
+        return task
+    raise TypeError(
+        "run_task takes an operator, a mapped operator or the result of calling a @task function, "
+        f"got {type(task).__name__}"
     )
 
 
+@contextlib.contextmanager
+def _put_in_a_dag(operator: BaseOperator | MappedOperator, file: str) -> Iterator[None]:
+    """Put a task that is in no Dag in one for this call. A template file is found next to ``file``."""
+    from airflow.sdk import DAG
+
+    if operator.get_dag() is not None:
+        yield
+        return
+    dag = DAG("run_task", schedule=None)
+    dag.fileloc = file
+    if isinstance(operator, MappedOperator):
+        operator.dag = dag
+    try:
+        dag.add_task(operator)
+        yield
+    finally:
+        if isinstance(operator, MappedOperator):
+            operator.dag = operator.task_group = None
+        else:
+            operator._dag = operator.task_group = None
+
+
 def _run_in_this_process(
-    ti: TaskInstance, operator: BaseOperator | MappedOperator, api: InMemoryExecutionAPI
+    ti: TaskInstance, operator: BaseOperator | MappedOperator, api: RunTaskExecutionAPI
 ) -> BaseException | None:
     """Run the task instance in this process, and return the exception the task raised, if any."""
     return run_task_in_process(ti=ti, task=operator, client=api.build_client()).error
 
 
+@attrs.define(frozen=True)
+class _Attempt:
+    """
+    A try of a task instance. A task that defers continues it in another call of ``run_task``.
+
+    :param ti: The task instance.
+    :param api: The API that answers its requests.
+    :param finished: The tasks whose return values the test gives.
+    """
+
+    ti: TaskInstance
+    api: RunTaskExecutionAPI
+    finished: frozenset[str]
+
+
 def _run_task(
     task: BaseOperator | MappedOperator | XComArg,
     launch: Callable[
-        [TaskInstance, BaseOperator | MappedOperator, InMemoryExecutionAPI], BaseException | None
+        [TaskInstance, BaseOperator | MappedOperator, RunTaskExecutionAPI], BaseException | None
     ],
     *,
-    upstream: Mapping[str, Any] | None = None,
-    upstream_xcoms: Mapping[tuple[str, str], Any] | None = None,
-    variables: Mapping[str, str] | None = None,
-    connections: Iterable[Connection] = (),
-    dag_run: DagRunInputs | None = None,
-    previous_success: Mapping[str, datetime] | None = None,
-    map_index: int = -1,
-    try_number: int = 1,
+    resume_from: TaskTestResult | None = None,
+    event: Any = NOTSET,
+    run_callbacks: bool = False,
+    **inputs: Any,
 ) -> TaskTestResult:
     """
     Run the task instance as ``run_task`` does, started by ``launch``, and read the result from the API.
@@ -388,18 +462,150 @@ def _run_task(
     """
     if threading.current_thread() is not threading.main_thread():
         raise RuntimeError("run_task must be called from the main thread")
-    if isinstance(task, PlainXComArg):
-        operator = task.operator
-    elif isinstance(task, (BaseOperator, MappedOperator)):
-        operator = task
-    else:
-        raise TypeError(
-            "run_task takes an operator, a mapped operator or the result of calling a @task function, "
-            f"got {type(task).__name__}"
+    operator = _get_operator(task)
+    dag = cast("DAG", operator.get_dag())
+    if (resume_from is None) != isinstance(event, ArgNotSet):
+        raise ValueError(
+            "Give resume_from and event together: the task resumes with the event of its trigger"
         )
-    dag = operator.get_dag()
-    if dag is None:
-        raise ValueError(f"Task {operator.task_id!r} is not in a Dag. Create it inside `with DAG(...)`.")
+    upstream_xcoms: Mapping[tuple[str, int, str], Any] = {}
+    if resume_from is None:
+        attempt, upstream_xcoms = _create_attempt(operator, dag, **inputs)
+    else:
+        attempt = _resume_attempt(operator, resume_from, event, inputs)
+    ti, api = attempt.ti, attempt.api
+    try:
+        with _restore_secrets_masker(), _isolate_environment() as removed_environment_variables:
+            for (task_id, index, key), value in upstream_xcoms.items():
+                coordinate = XComCoordinate(dag_id=ti.dag_id, run_id=ti.run_id, task_id=task_id)
+                api.xcoms[ti.dag_id, ti.run_id, task_id, key, index] = XCom._store(
+                    coordinate, index, key, value
+                )
+            with _notify_nobody(run_callbacks):
+                exception = launch(ti, operator, api)
+            update = api.state_updates[-1]
+            try:
+                # The classes a downstream task of the Dag can load the results with.
+                with allow_declared_deserialization_classes(dag):
+                    xcoms = {
+                        key: XCom._load(XComResult(key=key, value=value))
+                        for (*coordinate, key, index), value in api.xcoms.items()
+                        if (*coordinate, index) == (ti.dag_id, ti.run_id, ti.task_id, ti.map_index)
+                    }
+                    deferral = _build_deferral(update) if isinstance(update, TIDeferredStatePayload) else None
+            except ImportError as error:
+                raise ImportError(
+                    f"Task {operator.task_id!r} ended in state {TaskInstanceState(update.state).value!r}. "
+                    "run_task cannot read a value the task stored, and a real run cannot load it either, "
+                    f"unless [core] allowed_deserialization_classes names its class: {error}"
+                ) from error
+    except Exception:
+        # A refused request can make a later step fail. Name the request, which is the cause.
+        api.raise_if_refused()
+        raise
+    api.raise_if_refused(exception)
+
+    _warn_of_ignored_environment_variables(operator.task_id, api, removed_environment_variables)
+    missing_xcoms = _find_missing_xcoms(operator.task_id, api, attempt.finished)
+    if missing_xcoms:
+        unknown = sorted({task_id for _, _, task_id, _, _ in api.missing_xcoms} - dag.task_dict.keys())
+        warnings.warn(
+            f"Task {operator.task_id!r} pulled XComs that the test did not give, so it got the default of "
+            f"each pull: {', '.join(missing_xcoms)}. "
+            + (
+                f"Dag {dag.dag_id!r} has no task {', '.join(map(repr, unknown))}."
+                if unknown
+                else "Give each to run_task, also when its value is None."
+            ),
+            stacklevel=3,
+        )
+    return TaskTestResult(
+        state=TaskInstanceState(update.state),
+        task_id=ti.task_id,
+        map_index=cast("int", ti.map_index),
+        try_number=ti.try_number,
+        return_value=xcoms.get(XCom.XCOM_RETURN_KEY),
+        xcoms=xcoms,
+        exception=exception,
+        rendered_fields=api.rendered_fields or {},
+        rendered_map_index=api.rendered_map_index,
+        skipped_downstream=list(
+            dict.fromkeys(
+                skipped if isinstance(skipped, str) else skipped[0] for skipped in api.skipped_downstream
+            )
+        ),
+        outlet_events=(
+            _build_asset_events(update, api.run_context.dag_run.partition_key)
+            if isinstance(update, TISuccessStatePayload)
+            else []
+        ),
+        variables=dict(api.variables),
+        triggered_dag_runs=[
+            TriggeredDagRunRecord(
+                dag_id=dag_id,
+                run_id=run_id,
+                logical_date=payload.logical_date,
+                run_after=payload.run_after,
+                conf=payload.conf or {},
+                reset_dag_run=bool(payload.reset_dag_run),
+                note=payload.note,
+            )
+            for dag_id, run_id, payload in api.triggered_dag_runs
+        ],
+        deferral=deferral,
+        reschedule_date=update.reschedule_date if isinstance(update, TIRescheduleStatePayload) else None,
+        missing_inputs=[
+            *missing_xcoms,
+            *(f"variables[{key!r}]" for key in sorted(api.missing_variables)),
+            *(f"connections[{conn_id!r}]" for conn_id in sorted(api.missing_connections)),
+        ],
+        _attempt=attempt if deferral else None,
+    )
+
+
+def _build_deferral(update: TIDeferredStatePayload) -> DeferralRecord:
+    return DeferralRecord(
+        classpath=update.classpath,
+        trigger_kwargs=cast("dict[str, Any]", deserialize(cast("dict", update.trigger_kwargs or {}))),
+        trigger_timeout=update.trigger_timeout,
+        next_method=update.next_method,
+        next_kwargs=cast("dict[str, Any]", deserialize(update.next_kwargs or {})),
+    )
+
+
+def _resume_attempt(
+    operator: BaseOperator | MappedOperator, first: TaskTestResult, event: Any, inputs: Mapping[str, Any]
+) -> _Attempt:
+    """Return the try that ``first`` left at a deferral, as it is when the event of the trigger arrives."""
+    defaults = cast("dict[str, Any]", run_task.__kwdefaults__)
+    if given := sorted(name for name, value in inputs.items() if value != defaults[name]):
+        raise ValueError(f"The task resumes with the inputs of its first call, so do not give {given} again")
+    if first.deferral is None:
+        raise ValueError(f"resume_from is a run that did not defer: it ended in {first.state.value!r}")
+    attempt = cast("_Attempt", first._attempt)
+    if (attempt.ti.dag_id, attempt.ti.task_id) != (operator.dag_id, operator.task_id):
+        raise ValueError(
+            f"resume_from is a run of task {attempt.ti.task_id!r} of Dag {attempt.ti.dag_id!r}, and this call "
+            f"runs task {operator.task_id!r} of Dag {operator.dag_id!r}"
+        )
+    next_kwargs = cast("dict", serialize({**first.deferral.next_kwargs, "event": event}))
+    return attrs.evolve(attempt, api=attempt.api.build_resumed(first.deferral.next_method, next_kwargs))
+
+
+def _create_attempt(
+    operator: BaseOperator | MappedOperator,
+    dag: DAG,
+    *,
+    upstream: Mapping[str, Any] | None = None,
+    upstream_xcoms: Mapping[tuple[str, str], Any] | None = None,
+    variables: Mapping[str, str | dict | list] | None = None,
+    connections: Iterable[Connection] = (),
+    dag_run: DagRunInputs | None = None,
+    previous_success: Mapping[str, datetime] | None = None,
+    map_index: int = -1,
+    try_number: int = 1,
+) -> tuple[_Attempt, Mapping[tuple[str, int, str], Any]]:
+    """Return a new try in the run that the inputs describe, and the XComs to store before it starts."""
     if dag_run is None:
         dag_run = DagRunInputs()
     connections = list(connections)
@@ -409,12 +615,12 @@ def _run_task(
         dag,
         upstream=upstream or {},
         upstream_xcoms=upstream_xcoms or {},
-        variables=variables or {},
         connections=connections,
         previous_success=previous_success or {},
         map_index=map_index,
         try_number=try_number,
     )
+    stored_variables = _serialize_variables(variables or {})
     state = _build_run_state(dag, upstream or {}, upstream_xcoms or {})
     _check_task_instance(operator, state, map_index)
 
@@ -466,14 +672,13 @@ def _run_task(
         partition_key=dag_run.partition_key,
     )
     max_tries = operator.retries or 0
-    api = InMemoryExecutionAPI(
-        run,
-        max_tries=max_tries,
-        should_retry=try_number <= max_tries,
-        task_instances=state.task_instances,
-        task_coordinates=(operator.task_id, map_index),
+    run_context = TIRunContext(
+        dag_run=run, max_tries=max_tries, should_retry=try_number <= max_tries, multi_team=False
     )
-    api.variables.update(variables or {})
+    api = RunTaskExecutionAPI(
+        run_context, task_id=operator.task_id, map_index=map_index, map_indexes=state.task_instances
+    )
+    api.variables.update(stored_variables)
     api.previous_success = PrevSuccessfulDagRunResponse(
         **{key: timezone.convert_to_utc(date) for key, date in (previous_success or {}).items()}
     )
@@ -490,76 +695,7 @@ def _run_task(
         dag_version_id=uuid7(),
         queue=operator.queue,
     )
-    own = (operator.dag_id, run.run_id, operator.task_id)
-    try:
-        with _restore_secrets_masker(), _isolate_secrets() as removed_environment_variables:
-            for (task_id, index, key), value in state.xcoms.items():
-                coordinate = XComCoordinate(dag_id=dag.dag_id, run_id=run.run_id, task_id=task_id)
-                api.xcoms[dag.dag_id, run.run_id, task_id, key, index] = XCom._store(
-                    coordinate, index, key, value
-                )
-            exception = launch(ti, operator, api)
-            update = api.state_updates[-1]
-            try:
-                # The classes a downstream task of the Dag can load the results with.
-                with allow_declared_deserialization_classes(dag):
-                    xcoms = {
-                        key: XCom._load(XComResult(key=key, value=value))
-                        for (*coordinate, key, index), value in api.xcoms.items()
-                        if tuple(coordinate) == own and index == map_index
-                    }
-            except ImportError as error:
-                raise ImportError(
-                    f"Task {operator.task_id!r} ended in state {TaskInstanceState(update.state).value!r}. "
-                    "run_task cannot read an XCom the task stored, and a downstream task cannot either, "
-                    f"unless [core] allowed_deserialization_classes names its class: {error}"
-                ) from error
-    except Exception:
-        # A refused request can make a later step fail. Name the request, which is the cause.
-        api.raise_if_unhandled()
-        raise
-    api.raise_if_unhandled()
-
-    _warn_of_ignored_environment_variables(operator.task_id, api, removed_environment_variables)
-    result = TaskTestResult(
-        state=TaskInstanceState(update.state),
-        task_id=operator.task_id,
-        map_index=map_index,
-        try_number=try_number,
-        return_value=xcoms.get(XCom.XCOM_RETURN_KEY),
-        xcoms=xcoms,
-        exception=exception,
-        rendered_fields=api.rendered_fields or {},
-        rendered_map_index=api.rendered_map_index,
-        skipped_downstream=api.skipped_downstream,
-        variables=dict(api.variables),
-        triggered_dag_runs=[
-            TriggeredDagRunRecord(
-                dag_id=dag_id,
-                run_id=run_id,
-                logical_date=payload.logical_date,
-                run_after=payload.run_after,
-                conf=payload.conf or {},
-                reset_dag_run=bool(payload.reset_dag_run),
-                note=payload.note,
-            )
-            for dag_id, run_id, payload in api.triggered_dag_runs
-        ],
-    )
-    if isinstance(update, TISuccessStatePayload):
-        return attrs.evolve(result, outlet_events=_get_recorded_outlet_events(update, dag_run.partition_key))
-    if isinstance(update, TIRescheduleStatePayload):
-        return attrs.evolve(result, reschedule_date=update.reschedule_date)
-    if isinstance(update, TIDeferredStatePayload):
-        deferral = DeferralRecord(
-            classpath=update.classpath,
-            trigger_kwargs=cast("dict[str, Any]", deserialize(cast("dict", update.trigger_kwargs or {}))),
-            trigger_timeout=update.trigger_timeout,
-            next_method=update.next_method,
-            next_kwargs=cast("dict[str, Any]", deserialize(update.next_kwargs or {})),
-        )
-        return attrs.evolve(result, deferral=deferral)
-    return result
+    return _Attempt(ti=ti, api=api, finished=state.finished), state.xcoms
 
 
 def _infer_manual_data_interval(timetable: object, logical_date: datetime) -> tuple[datetime, datetime]:
@@ -761,7 +897,6 @@ def _check_arguments(
     *,
     upstream: Mapping[str, Any],
     upstream_xcoms: Mapping[tuple[str, str], Any],
-    variables: Mapping[str, str],
     connections: Sequence[Connection],
     previous_success: Mapping[str, datetime],
     map_index: int,
@@ -801,14 +936,8 @@ def _check_arguments(
             raise ValueError(f"{task_id!r} is mapped, and upstream_xcoms takes only tasks that are not")
         if key == XCom.XCOM_RETURN_KEY:
             raise ValueError(f"Give the return value of {task_id!r} in upstream, not in upstream_xcoms")
-        try:
-            check_xcom_key_writable(key)
-        except XComWriteRejected as e:
-            raise ValueError(f"upstream_xcoms key {key!r} is reserved: {e}") from None
-    if not_text := sorted(key for key, value in variables.items() if not isinstance(value, str)):
-        raise TypeError(
-            f"Variables hold text. Serialize the value of {not_text} first, as Variable.set does."
-        )
+        if (reserved := get_reserved_xcom_key_error(key)) is not None:
+            raise ValueError(f"upstream_xcoms key {key!r} is reserved: {reserved}")
     conn_ids = [conn.conn_id for conn in connections]
     if repeated := sorted({conn_id for conn_id in conn_ids if conn_ids.count(conn_id) > 1}):
         raise ValueError(f"connections has more than one connection for {repeated}")
@@ -816,6 +945,24 @@ def _check_arguments(
         raise ValueError(f"Connections need a conn_type, as a stored connection has one: {untyped}")
     if unknown := sorted(set(previous_success) - _PREVIOUS_SUCCESS_KEYS):
         raise ValueError(f"previous_success takes {sorted(_PREVIOUS_SUCCESS_KEYS)}, got {unknown}")
+
+
+def _serialize_variables(variables: Mapping[str, str | dict | list]) -> dict[str, str]:
+    """Return the text that each Variable holds, as a Variable holds only text."""
+    return {key: _serialize_variable(key, value) for key, value in variables.items()}
+
+
+def _serialize_variable(key: str, value: str | dict | list) -> str:
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, (dict, list)):
+        raise TypeError(
+            f"Variable {key!r} takes text, or a dict or list to store as JSON, got {type(value).__name__}"
+        )
+    try:
+        return json.dumps(value)
+    except (TypeError, ValueError) as error:
+        raise TypeError(f"Variable {key!r} cannot be stored as JSON: {error}") from error
 
 
 def _get_referenced_xcoms(operator: BaseOperator | MappedOperator) -> set[tuple[str, str]]:
@@ -832,39 +979,78 @@ def _get_referenced_xcoms(operator: BaseOperator | MappedOperator) -> set[tuple[
     }
 
 
-def _get_recorded_outlet_events(
+def _build_asset_events(
     update: TISuccessStatePayload, run_partition_key: str | None
 ) -> list[AssetEventRecord]:
-    """Return the asset events the server records for a task that succeeded, with the server's grouping."""
-    plan = plan_outlet_events(
-        update.task_outlets or [], update.outlet_events or [], run_partition_key=run_partition_key
-    )
-    recorded: list[AssetEventRecord] = []
-    for name, uri in plan.assets:
-        payloads = plan.payloads.get((name, uri)) or [({}, run_partition_key)]
-        recorded.extend(
-            AssetEventRecord(name=name, uri=uri, extra=extra, partition_key=partition_key)
-            for extra, partition_key in payloads
-        )
-    recorded.extend(
-        AssetEventRecord(
-            name=name,
-            uri=uri,
-            extra=json.loads(extra),
-            source_alias_names=tuple(sorted(aliases)),
-            partition_key=run_partition_key,
-        )
-        for ((name, uri), _, extra), aliases in plan.from_aliases.items()
-    )
-    return recorded
+    """
+    Return the asset events the server records for a task that succeeded.
+
+    Each asset in the outlets has an event, also one that the task wrote nothing to. An event sent through an
+    alias counts only for a declared alias, and events through several aliases with the same asset and extras
+    become one event.
+    """
+    outlets = update.task_outlets or []
+    direct: dict[tuple[str, str], list[AssetEventRecord]] = {
+        (outlet.name, outlet.uri): []
+        for outlet in outlets
+        if outlet.type == "Asset" and outlet.name and outlet.uri
+    }
+    declared_aliases = {outlet.name for outlet in outlets if outlet.type == "AssetAlias" and outlet.name}
+    through_aliases: dict[tuple[str, str, str, str], set[str]] = {}
+    for event in update.outlet_events or []:
+        name, uri = event["dest_asset_key"]["name"], event["dest_asset_key"]["uri"]
+        if (alias := event.get("source_alias_name")) is not None:
+            if alias in declared_aliases:
+                extras = (event.get("dest_asset_extra", {}), event["extra"])
+                asset_extra, extra = (json.dumps(value, sort_keys=True) for value in extras)
+                through_aliases.setdefault((name, uri, asset_extra, extra), set()).add(alias)
+        elif (name, uri) in direct:
+            partition_key = event.get("partition_key")
+            direct[name, uri].append(
+                AssetEventRecord(
+                    name=name,
+                    uri=uri,
+                    extra=event["extra"],
+                    partition_key=run_partition_key if partition_key is None else partition_key,
+                )
+            )
+    return [
+        *(
+            record
+            for (name, uri), records in direct.items()
+            for record in records
+            or [AssetEventRecord(name=name, uri=uri, extra={}, partition_key=run_partition_key)]
+        ),
+        *(
+            AssetEventRecord(
+                name=name,
+                uri=uri,
+                extra=json.loads(extra),
+                source_alias_names=tuple(sorted(aliases)),
+                partition_key=run_partition_key,
+            )
+            for (name, uri, _, extra), aliases in through_aliases.items()
+        ),
+    ]
 
 
-def _warn_of_ignored_environment_variables(
-    task_id: str, api: InMemoryExecutionAPI, removed: Set[str]
-) -> None:
+def _find_missing_xcoms(task_id: str, api: RunTaskExecutionAPI, finished: Set[str]) -> list[str]:
+    """Return the input that gives each XCom of another task that the task did not find."""
+    return sorted(
+        {
+            f"upstream[{producer!r}]"
+            if key == XCom.XCOM_RETURN_KEY
+            else f"upstream_xcoms[{producer!r}, {key!r}]"
+            for *_, producer, key, _ in api.missing_xcoms
+            if producer != task_id and (key != XCom.XCOM_RETURN_KEY or producer not in finished)
+        }
+    )
+
+
+def _warn_of_ignored_environment_variables(task_id: str, api: RunTaskExecutionAPI, removed: Set[str]) -> None:
     """Log one warning naming each removed environment variable that holds a value the task did not find."""
-    asked = {_VARIABLE_ENV_PREFIX + key.upper() for key in api.not_found_variables} | {
-        _CONNECTION_ENV_PREFIX + conn_id.upper() for conn_id in api.not_found_connections
+    asked = {_VARIABLE_ENV_PREFIX + key.upper() for key in api.missing_variables} | {
+        _CONNECTION_ENV_PREFIX + conn_id.upper() for conn_id in api.missing_connections
     }
     if names := sorted(asked.intersection(removed)):
         log.warning(
@@ -889,34 +1075,64 @@ def _restore_secrets_masker() -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def _isolate_secrets() -> Iterator[Set[str]]:
+def _isolate_environment() -> Iterator[Set[str]]:
     """
-    Leave the Execution API, which holds the test's values, as the only source of secrets.
+    Leave the Execution API as the only source of secrets, and put the environment and directory back after.
 
     Removes the ``AIRFLOW_VAR_*`` and ``AIRFLOW_CONN_*`` environment variables and empties the options
     that name a custom secrets backend, so a process the task starts inherits the same. Yields the
     names of the removed environment variables.
     """
-    removed = {
-        key: value
-        for key, value in os.environ.items()
-        if key.startswith((_VARIABLE_ENV_PREFIX, _CONNECTION_ENV_PREFIX))
-    }
-    options = {name: os.environ.get(name) for name in _SECRETS_BACKEND_ENV_OPTIONS}
-    for key in removed:
-        del os.environ[key]
-    os.environ.update(dict.fromkeys(options, ""))
+    environment = dict(os.environ)
+    removed = {key for key in environment if key.startswith((_VARIABLE_ENV_PREFIX, _CONNECTION_ENV_PREFIX))}
+    directory = os.open(".", os.O_RDONLY)
     # SecretCache has no public way to set its entries aside and put them back.
     cached, SecretCache._cache = SecretCache._cache, None
-    clear_secrets_backends_cache()
     try:
-        yield removed.keys()
+        for key in removed:
+            del os.environ[key]
+        os.environ.update(dict.fromkeys(_SECRETS_BACKEND_ENV_OPTIONS, ""))
+        clear_secrets_backends_cache()
+        yield removed
     finally:
+        os.environ.clear()
+        os.environ.update(environment)
         clear_secrets_backends_cache()
         SecretCache._cache = cached
-        for name, value in options.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
-        os.environ.update(removed)
+        os.fchdir(directory)
+        os.close(directory)
+
+
+@contextlib.contextmanager
+def _notify_nobody(run_callbacks: bool) -> Iterator[None]:
+    """
+    Run the task without the metrics of Airflow and Sentry.
+
+    Without ``run_callbacks``, also without the callbacks and emails of the task and the listeners.
+    """
+    from airflow.sdk.execution_time import task_runner
+
+    replaced: dict[str, Any] = {}
+    # ConfiguredSentry is a subclass of NoopSentry.
+    if type(task_runner.Sentry) is not NoopSentry:
+        replaced["run"] = task_runner.run.__wrapped__  # type: ignore[attr-defined]
+    if not run_callbacks:
+        listeners = ListenerManager()
+        listeners.add_hookspecs(lifecycle)
+        listeners.add_hookspecs(taskinstance)
+        replaced["get_listener_manager"] = lambda: listeners
+        run_state_change_callbacks: Callable[..., None] = task_runner._run_task_state_change_callbacks
+        replaced["_run_task_state_change_callbacks"] = lambda task, kind, context, log: (
+            run_state_change_callbacks(SimpleNamespace(**{kind: ()}), kind, context, log)
+        )
+        replaced["_send_error_email_notification"] = lambda *args, **kwargs: None
+    kept = {name: getattr(task_runner, name) for name in replaced}
+    metrics_backend, stats._backend = stats._backend, NoStatsLogger()
+    try:
+        for name, value in replaced.items():
+            setattr(task_runner, name, value)
+        yield
+    finally:
+        for name, value in kept.items():
+            setattr(task_runner, name, value)
+        stats._backend = metrics_backend

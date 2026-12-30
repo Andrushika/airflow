@@ -391,7 +391,7 @@ def run_in_memory(operator: Any, dag_run: DagRunModel, *, map_index: int, **kwar
         try:
             inputs = DagRunInputs(**run_values)
             with stop_if_blocked():
-                return project_in_memory(run_task(operator, dag_run=inputs, **kwargs))
+                return project_in_memory(run_task(operator, dag_run=inputs, run_callbacks=True, **kwargs))
         except BaseException as e:
             return {"run_task raised": describe_error(e)}
 

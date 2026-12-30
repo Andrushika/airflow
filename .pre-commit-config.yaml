@@ -2099,7 +2099,7 @@ repos:
         files: ^task-sdk/src/airflow/sdk/importers/yaml_importer/(models/.*|parser|versions/.*)\.py$
         require_serial: true
       - id: update-run-task-routes-doc
-        name: Update the Execution API requests run_task assumes or refuses in its docs
+        name: Update the Execution API requests run_task refuses in its docs
         env:
           PYTHONPYCACHEPREFIX: .build/pycache
         entry: uv run --frozen --no-progress --project task-sdk -s scripts/ci/prek/update_run_task_routes_doc.py
