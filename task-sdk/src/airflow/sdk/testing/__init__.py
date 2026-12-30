@@ -93,6 +93,8 @@ from airflow.sdk.testing._execution_api import (
 
 if TYPE_CHECKING:
     from airflow.sdk import DAG, Asset, Connection
+    from airflow.sdk.definitions._internal.expandinput import ExpandInput
+    from airflow.sdk.definitions.param import ParamsDict
 
 __all__ = [
     "AssetEventRecord",
@@ -685,7 +687,7 @@ def _build_run_state(
     def get_map_indexes(task: BaseOperator | MappedOperator) -> Sequence[int] | None:
         if not _is_mapped(task):
             return [-1]
-        expand_inputs = [group._expand_input for group in task.iter_mapped_task_groups()]
+        expand_inputs: list[ExpandInput] = [group._expand_input for group in task.iter_mapped_task_groups()]
         if isinstance(task, MappedOperator):
             expand_inputs.append(task._get_specified_expand_input())
         lengths = [
@@ -747,7 +749,7 @@ def _check_task_instance(operator: BaseOperator | MappedOperator, state: _RunSta
 
 def _validate_conf_against_dag_params(dag: DAG, conf: Mapping[str, Any]) -> None:
     """Validate conf against the Params of the Dag, as Airflow does before it creates a Dag run."""
-    params = copy.deepcopy(dag.params)
+    params = cast("ParamsDict", copy.deepcopy(dag.params))
     for key, value in conf.items():
         params[key] = value
     params.validate()

@@ -116,9 +116,7 @@ def client(request: pytest.FixtureRequest, async_db_engine):
 
 @pytest.fixture(scope="module")
 def in_process_execution_api():
-    # One per module, as the Dag processor and triggerer keep one per process: an app that served a
-    # request stays alive until the process exits, because Cadwyn and FastAPI cache its routes in
-    # module-level dicts. The transport stops its event loop and thread when it is garbage collected.
+    # Building the versioned routes is expensive, but each test needs its own client headers and cookies.
     return InProcessExecutionAPI()
 
 

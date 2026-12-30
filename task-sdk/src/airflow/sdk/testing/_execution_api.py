@@ -51,7 +51,6 @@ from airflow.sdk.api.datamodels._generated import (
     TIRunContext,
     TISkippedDownstreamTasksStatePayload,
     TISuccessStatePayload,
-    TITargetStatePayload,
     TITerminalStatePayload,
     TriggerDAGRunPayload,
     VariablePostBody,
@@ -75,7 +74,6 @@ _COUNTS_UNKNOWN_EXPANSION = (
 _TIStateUpdate = (
     TITerminalStatePayload
     | TISuccessStatePayload
-    | TITargetStatePayload
     | TIDeferredStatePayload
     | TIRescheduleStatePayload
     | TIAwaitingInputStatePayload
