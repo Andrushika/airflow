@@ -2393,6 +2393,26 @@ def test_template_file_of_a_task_outside_a_dag_is_found_next_to_the_test(request
     assert result.return_value == "from 2026-03-05"
 
 
+def test_template_file_of_a_task_outside_a_dag_is_found_next_to_the_caller_outside_pytest(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("PYTEST_CURRENT_TEST")
+    (tmp_path / "alone.sh").write_text("echo helper")
+    helper = {"run_task": run_task}
+    exec(compile("def call(op): return run_task(op)", tmp_path / "helper.py", "exec"), helper)
+
+    result = helper["call"](BashOperator(task_id="alone", bash_command="alone.sh"))
+
+    assert result.return_value == "helper", result.exception
+
+
+def test_missing_template_file_of_a_task_in_a_dag_gives_the_error_of_a_real_run():
+    with DAG("load"):
+        op = BashOperator(task_id="load", bash_command="missing.sh")
+
+    assert run_task(op).exception.args == ("missing.sh",)
+
+
 @pytest.mark.parametrize("error", [None, ValueError("boom")], ids=["success", "failure"])
 def test_environment_and_directory_are_put_back(error, tmp_path, monkeypatch):
     monkeypatch.setenv("CHANGED", "before")
@@ -2636,9 +2656,15 @@ def test_deferred_task_resumes_with_the_event():
     assert second.xcoms == {"job_id": "job-7", "return_value": second.return_value}
 
 
+def test_resume_without_an_event_gives_the_task_none():
+    first = run_task(SubmitThenFinish(task_id="submit"))
+
+    assert first.resume().return_value["event"] is None
+
+
 def test_resumed_task_can_defer_and_resume_again():
     second = run_task(SubmitThenFinish(task_id="submit")).resume(event="again")
-    third = second.resume(event=None)
+    third = second.resume()
 
     assert second.state == TaskInstanceState.DEFERRED
     assert (third.return_value["job_id"], third.return_value["step"]) == ("job-7", "second")
@@ -2696,7 +2722,7 @@ def test_resumed_task_continues_the_same_try(time_machine):
     )
     time_machine.shift(timedelta(days=1))
 
-    second = first.resume(event=None)
+    second = first.resume()
 
     assert second.state == TaskInstanceState.SUCCESS, second.exception
     assert second.return_value == first.xcoms["before"]
@@ -2712,7 +2738,7 @@ def test_resumed_task_keeps_the_dag_runs_it_triggered():
         def finish(self, context, event):
             return None
 
-    result = run_task(TriggerThenWait(task_id="trigger")).resume(event=None)
+    result = run_task(TriggerThenWait(task_id="trigger")).resume()
 
     assert [(run.dag_id, run.run_id) for run in result.triggered_dag_runs] == [("load", "monday")]
 
@@ -2742,7 +2768,7 @@ def test_class_an_operator_declares_is_loaded_from_its_deferral():
     first = run_task(op)
 
     assert first.deferral.next_kwargs == {"report": Report(rows=3)}
-    assert first.resume(event=None).return_value == 3
+    assert first.resume().return_value == 3
 
 
 @pytest.mark.parametrize("run_callbacks", [False, True])
@@ -2778,7 +2804,7 @@ def test_resumed_task_outside_a_dag_finds_its_template_file(request):
         QueryThenReturn(task_id="query", sql="alone.sql"), dag_run=DagRunInputs(logical_date=LOGICAL_DATE)
     )
 
-    result = first.resume(event=None)
+    result = first.resume()
 
     assert result.return_value == "SELECT '2026-03-05'"
 

@@ -33,10 +33,12 @@ import threading
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set, Sized
 from datetime import datetime, timedelta
-from types import SimpleNamespace
+from pathlib import Path
+from types import FrameType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import attrs
+import jinja2
 import structlog
 from uuid6 import uuid7
 
@@ -119,6 +121,8 @@ _CONNECTION_ENV_PREFIX = "AIRFLOW_CONN_"
 _SECRETS_BACKEND_ENV_OPTIONS = tuple(
     f"AIRFLOW__{section.upper()}__{key.upper()}" for section, key in CUSTOM_BACKEND_CONFIG_KEYS.values()
 )
+# The Dag that a task in no Dag runs in.
+_NO_DAG_ID = "run_task"
 _PREVIOUS_SUCCESS_KEYS = frozenset(PrevSuccessfulDagRunResponse.model_fields)
 _Launch = Callable[[TaskInstance, BaseOperator | MappedOperator, RunTaskExecutionAPI], BaseException | None]
 
@@ -243,7 +247,7 @@ class TaskTestResult:
     missing_inputs: list[str] = attrs.field(factory=list)
     _attempt: _Attempt | None = attrs.field(default=None, repr=False, eq=False, alias="_attempt")
 
-    def resume(self, *, event: Any) -> TaskTestResult:
+    def resume(self, *, event: Any = None) -> TaskTestResult:
         """
         Run the rest of a task that deferred, as when its trigger fires, and return the new result.
 
@@ -251,7 +255,7 @@ class TaskTestResult:
         ``run_callbacks`` of the call that gave this result, and what it stored before. This result does not
         change, so it can be resumed again with another event.
 
-        :param event: The payload of the event that the trigger fires.
+        :param event: The payload of the event that the trigger fires. If not given, it is ``None``.
         """
         return _resume_task(self, _run_in_this_process, event)
 
@@ -353,7 +357,9 @@ def run_task(
     .. note:: |experimental|
 
     :param task: The operator, mapped operator, or the result of calling a ``@task`` function. A task that
-        is in no Dag runs in an empty Dag, ``run_task``, whose file is the file of the caller.
+        is in no Dag runs in an empty Dag, ``run_task``, whose file is the test file, also when a helper in
+        another file makes the call. If no function of the test file is in the call, it is the file of the
+        caller.
     :param upstream: The return value the task receives from each upstream task, by task id. The upstream
         task does not run, and its settings are not checked. For a mapped upstream task, or one in
         a mapped task group, give a list with one return value per map index. For a task with
@@ -376,7 +382,7 @@ def run_task(
         retry emails and to call the listeners.
     """
     operator = _get_operator(task)
-    with _put_in_a_dag(operator, sys._getframe(1).f_code.co_filename):
+    with _put_in_a_dag(operator, _find_test_file(sys._getframe(1))):
         return _run_task(
             operator,
             _run_in_this_process,
@@ -403,6 +409,19 @@ def _get_operator(task: BaseOperator | MappedOperator | XComArg) -> BaseOperator
     )
 
 
+def _find_test_file(caller: FrameType) -> str:
+    """Return the file of the test that pytest runs, if it led to this call, else the file of the caller."""
+    # Such as "tests/test_etl.py::test_query[a::b] (call)", with a path from the root folder of pytest.
+    test_path = os.environ.get("PYTEST_CURRENT_TEST", "").partition("::")[0]
+    parts = Path(test_path).parts
+    frame: FrameType | None = caller
+    while frame is not None:
+        if Path(frame.f_code.co_filename).parts[-len(parts) :] == parts:
+            return frame.f_code.co_filename
+        frame = frame.f_back
+    return caller.f_code.co_filename
+
+
 @contextlib.contextmanager
 def _put_in_a_dag(operator: BaseOperator | MappedOperator, file: str) -> Iterator[None]:
     """Put a task that is in no Dag in one for this call. A template file is found next to ``file``."""
@@ -411,7 +430,7 @@ def _put_in_a_dag(operator: BaseOperator | MappedOperator, file: str) -> Iterato
     if operator.get_dag() is not None:
         yield
         return
-    dag = DAG("run_task", schedule=None)
+    dag = DAG(_NO_DAG_ID, schedule=None)
     dag.fileloc = file
     if isinstance(operator, MappedOperator):
         operator.dag = dag
@@ -528,6 +547,12 @@ def _run_attempt(
         api.raise_if_refused()
         raise
     api.raise_if_refused(exception)
+    if isinstance(exception, jinja2.TemplateNotFound) and dag.dag_id == _NO_DAG_ID:
+        # The repr, which a failed assertion shows, has only the name of the file.
+        exception.message = (
+            f"{exception.message}. Put the task in a Dag to look in the folders of its template_searchpath."
+        )
+        exception.args = (exception.message,)
 
     _warn_of_ignored_environment_variables(operator.task_id, api, removed_environment_variables)
     missing_xcoms = _find_missing_xcoms(operator.task_id, api, attempt.finished)

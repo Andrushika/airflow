@@ -250,15 +250,20 @@ The author of an operator can test it on its own, without a Dag:
         assert result.state == "success", result.exception
         assert result.return_value == "hello"
 
-For the call, ``run_task`` puts the task in an empty Dag with the id ``run_task``. A relative template
-file is looked up next to the file that calls ``run_task``. A task that takes a value from another task
-needs a Dag, because Airflow relates tasks only in a Dag.
+For the call, ``run_task`` puts the task in an empty Dag with the id ``run_task``. A task that takes a
+value from another task needs a Dag, because Airflow relates tasks only in a Dag.
+
+A relative template file, such as ``query.sql``, is looked up next to the test file, also when the test calls
+``run_task`` through a helper in ``conftest.py`` or in a plugin. To look in another folder, put the task in a
+Dag with a ``template_searchpath``. Do this too for a fixture in ``conftest.py`` that itself calls ``run_task``
+through a helper in another file, because the file is then looked up next to the helper.
 
 A deferrable task
 -----------------
 
 ``run_task`` returns when the task defers. It does not run the trigger. To run the rest of the task,
-call ``resume`` on the result with the payload that the trigger sends as ``event``:
+call ``resume`` on the result with the payload that the trigger sends as ``event``. Without ``event``, the
+payload is ``None``:
 
 .. code-block:: python
 
