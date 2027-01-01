@@ -16,6 +16,7 @@
 # under the License.
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import random
@@ -134,6 +135,10 @@ def task_sdk_client(in_process_execution_api):
     client.base_url = "http://in-process.invalid./"
     with client:
         yield client
+    # discard_async_engine_pool drops the pool after each test without closing its connections, and this API
+    # outlives the test, so they would stay open until garbage collection and could use up the server's limit.
+    loop = in_process_execution_api.transport.app.loop
+    asyncio.run_coroutine_threadsafe(settings.dispose_async_engine(), loop).result(timeout=5)
 
 
 @pytest.fixture
